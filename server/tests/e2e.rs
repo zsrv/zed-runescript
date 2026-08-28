@@ -1271,3 +1271,67 @@ fn semantic_tokens_full_then_delta_over_the_wire() {
     assert!(!stderr.contains("panicked"), "server panicked:\n{stderr}");
     client.shutdown();
 }
+
+/// A request sent straight after `didOpen`, with nothing in between, must be
+/// answered against the opened document.
+///
+/// Arrival order is the whole basis of document synchronisation: an editor
+/// opens a file and immediately asks about it, and there is no second chance
+/// if the answer comes back empty — nothing invalidates it afterwards. The
+/// server therefore processes one message at a time (`main.rs`); before that
+/// it drove them through `buffer_unordered(4)`, and since every notification
+/// handler yields at its `spawn_blocking`, the request's future started while
+/// `didOpen` was still installing the document. Roughly one whole-suite run in
+/// eleven lost this race, on this path and on `prepareRename`.
+///
+/// The race is decided by thread scheduling, so a single open cannot pin it
+/// down; the loop is what gives this teeth, and the suite's other eleven
+/// server processes supply the contention that made it show up at all.
+#[test]
+fn a_request_straight_after_did_open_sees_the_document() {
+    const TREES_LOC: &str = "[oak_tree]\nname=Oak tree\n";
+    let fixture = Fixture::builder()
+        .file("data/trees.loc", TREES_LOC)
+        .file("data/loc.pack", "0=oak_tree\n")
+        .build();
+    let mut client = Client::spawn();
+    client.initialize(fixture.root());
+    await_scan(&mut client);
+
+    for round in 0..25 {
+        // A fresh document each round: an already-open one is already in the
+        // world, and would answer whoever won the race.
+        let rel = format!("data/trees{round}.loc");
+        fixture.write(&rel, TREES_LOC);
+        let uri = client.open(&fixture.path(&rel), TREES_LOC, "locconfig");
+
+        let full = client.request(
+            "textDocument/semanticTokens/full",
+            serde_json::json!({ "textDocument": { "uri": uri } }),
+        );
+        assert_eq!(
+            full.get("data"),
+            Some(&serde_json::json!([0, 1, 8, 12, 0])),
+            "round {round}: the tokens of a just-opened document: {full}"
+        );
+
+        let prepared = client.request(
+            "textDocument/prepareRename",
+            serde_json::json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": 0, "character": 3 },
+            }),
+        );
+        assert_eq!(
+            prepared.pointer("/placeholder").and_then(|p| p.as_str()),
+            Some("oak_tree"),
+            "round {round}: the rename target of a just-opened document: {prepared}"
+        );
+
+        client.close(&uri);
+    }
+
+    let stderr = client.stderr();
+    assert!(!stderr.contains("panicked"), "server panicked:\n{stderr}");
+    client.shutdown();
+}
