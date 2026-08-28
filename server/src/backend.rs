@@ -259,6 +259,74 @@ impl Backend {
         true
     }
 
+    /// **Activate the file a request names.**
+    ///
+    /// LSP has no "the user switched tabs" notification. The reference
+    /// extension had one — `onDidChangeActiveTextEditor`
+    /// (`eventHandlers.ts:120-160`) — and used it to re-point its single
+    /// active-file cache every time the editor's focus moved. A language
+    /// server hears only `didOpen`, `didChange` and `didClose`, so returning
+    /// to an already-open tab is invisible to it: the cache went on describing
+    /// the file last opened or typed in, its guards correctly refused every
+    /// position in the file the user was actually looking at, and hover,
+    /// definition, references, completion, signature help, rename and semantic
+    /// tokens all answered nothing there until the user edited that file or
+    /// closed and reopened it.
+    ///
+    /// The signal LSP *does* give us is the request. A position-based request
+    /// names the file the user is interacting with, so serving it begins by
+    /// making it active — the same set-active-then-rebuild the reference's
+    /// focus change ran, placed *above* the cache guards rather than weakening
+    /// them. [`scan::open_document`] is that pair, and with the file as
+    /// [`World::active_document`] the rebuild takes `preserve = false` and
+    /// re-initialises the cache for it, which is exactly what is wanted.
+    ///
+    /// **Cost.** Alternating requests between two open files re-activate on
+    /// each one, at one single-file rebuild apiece — a parse and a match of
+    /// one buffer, on the order of a millisecond at real-corpus scale, where
+    /// the whole 2600-file scan measures 2.6s (Task 13). Repeat requests
+    /// against the same file take the fast path below and cost one read lock.
+    ///
+    /// **No IO under the write lock.** The rebuild's text comes from
+    /// [`World::text_of`], which prefers the open buffer, and this only ever
+    /// runs for a document the client has open — so the write-locked section
+    /// reads no file.
+    ///
+    /// A no-op, beyond the fast-path read, for anything that cannot be the
+    /// active document: a URI with no path, a document the client has not
+    /// opened, an unmonitored suffix — `.jm2` included, whose features read
+    /// the map model and never the active cache — and the common case of the
+    /// file already being active.
+    async fn ensure_active_document(&self, uri: &Url) {
+        let Ok(path) = uri.to_file_path() else {
+            return;
+        };
+        let probe = (uri.clone(), path.clone());
+        if !self
+            .read_world(move |world| needs_activation(world, &probe.0, &probe.1))
+            .await
+        {
+            return;
+        }
+        let world = Arc::clone(&self.world);
+        let uri = uri.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let mut guard = world.blocking_write();
+            // Handlers are serialised (`concurrency_level(1)`, see `main.rs`),
+            // so nothing can have moved between the read above and this write;
+            // the re-check costs two comparisons and makes that independent of
+            // the concurrency level.
+            if needs_activation(&guard, &uri, &path) {
+                scan::open_document(&path, &mut guard);
+            }
+        })
+        .await;
+        // Every other write path publishes, and a rebuild can raise or retract
+        // a diagnostic. The drain is idempotent, so an activation that changed
+        // nothing sends nothing.
+        self.publish_diagnostics().await;
+    }
+
     /// Consume the line span a `.jm2`'s edits have accumulated, if it is one.
     fn take_map_edit(&self, uri: &Url, path: &Path) -> Option<(u32, u32)> {
         if !scan::is_map_file(path) {
@@ -333,6 +401,29 @@ async fn publish_diagnostics(world: Arc<RwLock<World>>, client: Client) {
     for (uri, diagnostics) in resolved {
         client.publish_diagnostics(uri, diagnostics, None).await;
     }
+}
+
+/// Whether [`Backend::ensure_active_document`] has work to do for `path`.
+///
+/// **Both halves of "active" are checked**, because different things set them
+/// and they can legitimately disagree: `didChange` names the active document
+/// without rebuilding it (the rebuild is [`DEBOUNCE_MS`] out), and opening a
+/// `.jm2` names an active document the active-file cache never comes to hold.
+/// The post-condition of an activation is that both describe the file the
+/// request named — which is what [`scan::rebuild_file`]'s `preserve` test and
+/// every cache guard read, respectively.
+///
+/// The debounce is not defeated by this. A file that is already the active
+/// *cache*'s file stays on the fast path however stale its text is, so typing
+/// still costs one rebuild per burst and [`Backend::flush_pending_rebuild`]
+/// remains the thing that catches the window up.
+fn needs_activation(world: &World, uri: &Url, path: &Path) -> bool {
+    // `isValidFile` — nothing else has an active-file cache to point at.
+    scan::is_monitored(path)
+        // The buffer is what the rebuild would read; a file the client has not
+        // opened is not a file the user is looking at.
+        && world.docs.contains(uri)
+        && (world.active_document.as_deref() != Some(path) || !world.caches.active.is_for(path))
 }
 
 /// The `didChangeWatchedFiles` registration — V§2.5 loose ends, Z§B.
@@ -711,6 +802,7 @@ impl LanguageServer for Backend {
         let position = params.text_document_position_params;
         let uri = position.text_document.uri;
         let at = position.position;
+        self.ensure_active_document(&uri).await;
         Ok(self
             .read_world(move |world| features::hover::hover(world, &uri, at))
             .await)
@@ -723,6 +815,7 @@ impl LanguageServer for Backend {
         let position = params.text_document_position_params;
         let uri = position.text_document.uri;
         let at = position.position;
+        self.ensure_active_document(&uri).await;
         // `resolve_one` runs *after* `read_world` has dropped the guard — it
         // may have to read the declaring file to convert its columns — and on
         // a blocking thread, because that read is disk IO and this is the
@@ -742,6 +835,7 @@ impl LanguageServer for Backend {
         let uri = params.text_document_position.text_document.uri;
         let at = params.text_document_position.position;
         let include_declaration = params.context.include_declaration;
+        self.ensure_active_document(&uri).await;
         // Likewise: the guard is gone before any of the referencing files that
         // are not open is read, and the reading — which for a widely
         // referenced identifier is hundreds of files — happens on a blocking
@@ -771,6 +865,7 @@ impl LanguageServer for Backend {
         let uri = position.text_document.uri;
         let at = position.position;
         let trigger = features::completion::Trigger::from_context(params.context.as_ref());
+        self.ensure_active_document(&uri).await;
         let items = self
             .read_world(move |world| features::completion::completion(world, &uri, at, trigger))
             .await;
@@ -783,6 +878,7 @@ impl LanguageServer for Backend {
         let position = params.text_document_position_params;
         let uri = position.text_document.uri;
         let at = position.position;
+        self.ensure_active_document(&uri).await;
         Ok(self
             .read_world(move |world| features::signature::signature_help(world, &uri, at))
             .await)
@@ -854,6 +950,7 @@ impl LanguageServer for Backend {
     ) -> Result<Option<SemanticTokensResult>> {
         let uri = params.text_document.uri;
         let held = uri.clone();
+        self.ensure_active_document(&uri).await;
         let tokens = self
             .read_world(move |world| features::semantic::semantic_tokens(world, &held))
             .await;
@@ -875,6 +972,7 @@ impl LanguageServer for Backend {
     ) -> Result<Option<SemanticTokensFullDeltaResult>> {
         let uri = params.text_document.uri;
         let held = uri.clone();
+        self.ensure_active_document(&uri).await;
         let tokens = self
             .read_world(move |world| features::semantic::semantic_tokens(world, &held))
             .await;
@@ -965,12 +1063,21 @@ impl LanguageServer for Backend {
     /// been flushed, because "nothing here" and "nothing here *yet*" are the
     /// same answer from inside the debounce window. See
     /// [`Backend::flush_pending_rebuild`].
+    ///
+    /// **Activation comes first**, and the two are complementary rather than
+    /// redundant: activation decides *which* file the cache describes, the
+    /// flush decides *how current* it is. In that order the flush's rebuild
+    /// always runs with the target file active, so it takes the `preserve =
+    /// false` branch and re-initialises the cache for it; the other order
+    /// would have the flush snapshot-and-restore some other file's cache,
+    /// which activation would then have to undo.
     async fn prepare_rename(
         &self,
         params: TextDocumentPositionParams,
     ) -> Result<Option<PrepareRenameResponse>> {
         let uri = params.text_document.uri;
         let at = params.position;
+        self.ensure_active_document(&uri).await;
         let answer = self.prepare_rename_now(&uri, at).await?;
         let answer = match &answer {
             Err(message)
@@ -994,6 +1101,11 @@ impl LanguageServer for Backend {
         let at = position.position;
         let new_name = params.new_name;
 
+        // Activation, then the flush — see `prepare_rename` for why that
+        // order. A rename in a file the user has come back to, with an older
+        // edit of it still inside the debounce window, ends up with that file
+        // both active and current.
+        self.ensure_active_document(&uri).await;
         // Unconditionally, and *before* planning rather than after a failure:
         // a stale active-file cache does not only lose the match, it can hand
         // back one whose ranges point at where the text used to be, and edits
@@ -2253,5 +2365,423 @@ mod tests {
         );
 
         assert!(workspace_roots(&InitializeParams::default()).is_empty());
+    }
+
+    // ----------------------------------------------------------------------
+    // request-driven activation — the LSP focus gap
+    // ----------------------------------------------------------------------
+
+    const TABS_ENGINE_RS2: &str = "[command,mes](string $text)\n";
+
+    /// The proc both tabs call, so a request in either of them has something
+    /// to resolve to.
+    const SHARED_RS2: &str = "\
+// desc: Does a thing
+[proc,shared_proc](int $n)(int)
+return($n);
+";
+    /// The `mes` call is what gives this file a semantic token: COMMAND is one
+    /// of the few match types the reference's legend maps to `function`.
+    const TAB_A_RS2: &str = "\
+[proc,a_proc](int $count)(int)
+mes(\"hi\"); return(~shared_proc($count));
+";
+    const TAB_B_RS2: &str = "\
+[proc,b_proc](int $n)(int)
+return(~shared_proc($n));
+";
+
+    /// A scanned server with two script tabs open — `scripts/a.rs2` first and
+    /// `scripts/b.rs2` second, so `b` is the document the client last named
+    /// and `a` is the tab the user comes *back* to.
+    struct Tabs {
+        dir: tempfile::TempDir,
+        service: tower_lsp::LspService<Backend>,
+    }
+
+    impl Tabs {
+        async fn open() -> Tabs {
+            let dir = tempfile::Builder::new()
+                .prefix("runescript-tabs-")
+                .tempdir()
+                .expect("tempdir");
+            let write = |rel: &str, text: &str| {
+                let path = dir.path().join(rel);
+                std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+                std::fs::write(&path, text).expect("write");
+            };
+            write("engine.rs2", TABS_ENGINE_RS2);
+            write("script.pack", "0=mes\n");
+            write("scripts/shared.rs2", SHARED_RS2);
+            write("scripts/a.rs2", TAB_A_RS2);
+            write("scripts/b.rs2", TAB_B_RS2);
+            write("maps/m50_50.jm2", "==== MAP ====\n0 0 0 : h0\n");
+
+            let (service, socket) = tower_lsp::LspService::new(Backend::new);
+            // Nothing drains tower-lsp's client channel here, and every open
+            // publishes diagnostics; dropping the socket makes those sends
+            // fail fast instead of wedging the handler.
+            drop(socket);
+            {
+                let mut world = service.inner().world.write().await;
+                world.roots = vec![dir.path().to_path_buf()];
+                features::diagnostics::Diagnostics::install(&mut world);
+                let roots = world.roots.clone();
+                scan::full_scan_roots(&roots, &mut world);
+            }
+            let tabs = Tabs { dir, service };
+            tabs.did_open("scripts/a.rs2", TAB_A_RS2, "runescript")
+                .await;
+            tabs.did_open("scripts/b.rs2", TAB_B_RS2, "runescript")
+                .await;
+            tabs
+        }
+
+        fn backend(&self) -> &Backend {
+            self.service.inner()
+        }
+
+        fn path(&self, rel: &str) -> PathBuf {
+            self.dir.path().join(rel)
+        }
+
+        fn url(&self, rel: &str) -> Url {
+            Url::from_file_path(self.path(rel)).expect("absolute")
+        }
+
+        async fn did_open(&self, rel: &str, text: &str, language_id: &str) {
+            self.backend()
+                .did_open(DidOpenTextDocumentParams {
+                    text_document: TextDocumentItem {
+                        uri: self.url(rel),
+                        language_id: language_id.to_string(),
+                        version: 1,
+                        text: text.to_string(),
+                    },
+                })
+                .await;
+        }
+
+        async fn active_document(&self) -> Option<PathBuf> {
+            self.backend().world.read().await.active_document.clone()
+        }
+
+        async fn hover_at(&self, rel: &str, at: Position) -> Option<Hover> {
+            self.backend()
+                .hover(HoverParams {
+                    text_document_position_params: TextDocumentPositionParams {
+                        text_document: TextDocumentIdentifier { uri: self.url(rel) },
+                        position: at,
+                    },
+                    work_done_progress_params: WorkDoneProgressParams::default(),
+                })
+                .await
+                .expect("hover must not fail")
+        }
+
+        async fn completion_labels(
+            &self,
+            rel: &str,
+            at: Position,
+            trigger: &str,
+        ) -> Option<Vec<String>> {
+            let response = self
+                .backend()
+                .completion(CompletionParams {
+                    text_document_position: TextDocumentPositionParams {
+                        text_document: TextDocumentIdentifier { uri: self.url(rel) },
+                        position: at,
+                    },
+                    work_done_progress_params: WorkDoneProgressParams::default(),
+                    partial_result_params: PartialResultParams::default(),
+                    context: Some(CompletionContext {
+                        trigger_kind: CompletionTriggerKind::TRIGGER_CHARACTER,
+                        trigger_character: Some(trigger.to_string()),
+                    }),
+                })
+                .await
+                .expect("completion must not fail")?;
+            let items = match response {
+                CompletionResponse::Array(items) => items,
+                CompletionResponse::List(list) => list.items,
+            };
+            Some(items.into_iter().map(|item| item.label).collect())
+        }
+    }
+
+    /// The UTF-16 position of `needle` on `line`, as a client computes it.
+    fn utf16_position(text: &str, line: u32, needle: &str) -> Position {
+        let line_text = text.lines().nth(line as usize).expect("line exists");
+        let byte = line_text.find(needle).expect("needle on that line");
+        Position {
+            line,
+            character: line_text[..byte].encode_utf16().count() as u32,
+        }
+    }
+
+    /// The UTF-16 position just *after* `needle` — where the cursor sits once
+    /// the user has typed it.
+    fn utf16_position_after(text: &str, line: u32, needle: &str) -> Position {
+        let line_text = text.lines().nth(line as usize).expect("line exists");
+        let byte = line_text.find(needle).expect("needle on that line") + needle.len();
+        Position {
+            line,
+            character: line_text[..byte].encode_utf16().count() as u32,
+        }
+    }
+
+    fn hover_markdown(hover: &Hover) -> String {
+        match &hover.contents {
+            HoverContents::Markup(markup) => markup.value.clone(),
+            other => panic!("hover must be markdown: {other:?}"),
+        }
+    }
+
+    /// **The focus gap, and the whole of this fix.**
+    ///
+    /// LSP has no `onDidChangeActiveTextEditor`, so the single active-file
+    /// cache only ever re-pointed on `didOpen`/`didChange`/`didClose`. Return
+    /// to an already-open tab and every position-based feature in it was dead
+    /// — correctly so at the cache layer, which refuses another file's data —
+    /// until the user typed in it or closed and reopened it.
+    ///
+    /// The file a request names *is* the file the user is interacting with, so
+    /// the request activates it before it is served.
+    #[tokio::test]
+    async fn a_request_activates_the_file_it_names() {
+        let tabs = Tabs::open().await;
+        assert_eq!(
+            tabs.active_document().await,
+            Some(tabs.path("scripts/b.rs2")),
+            "b.rs2 was opened last, so a.rs2 is the tab being returned to"
+        );
+
+        // Hover — the user's exact scenario.
+        let at = utf16_position(TAB_A_RS2, 1, "shared_proc");
+        let hover = tabs
+            .hover_at("scripts/a.rs2", at)
+            .await
+            .expect("hover in the file the request names");
+        let markdown = hover_markdown(&hover);
+        assert!(
+            markdown.contains("**PROC**\u{2002}shared_proc"),
+            "{markdown}"
+        );
+        assert_eq!(
+            tabs.active_document().await,
+            Some(tabs.path("scripts/a.rs2")),
+            "the request made its own file the active one"
+        );
+
+        // Go-to-definition resolves from the same position.
+        let definition = tabs
+            .backend()
+            .goto_definition(GotoDefinitionParams {
+                text_document_position_params: TextDocumentPositionParams {
+                    text_document: TextDocumentIdentifier {
+                        uri: tabs.url("scripts/a.rs2"),
+                    },
+                    position: at,
+                },
+                work_done_progress_params: WorkDoneProgressParams::default(),
+                partial_result_params: PartialResultParams::default(),
+            })
+            .await
+            .expect("definition must not fail")
+            .expect("shared_proc has a declaration");
+        match definition {
+            GotoDefinitionResponse::Scalar(location) => {
+                assert_eq!(location.uri, tabs.url("scripts/shared.rs2"));
+            }
+            other => panic!("definition must be a single location: {other:?}"),
+        }
+
+        // And references, whose match also comes out of the active cache.
+        let references = tabs
+            .backend()
+            .references(ReferenceParams {
+                text_document_position: TextDocumentPositionParams {
+                    text_document: TextDocumentIdentifier {
+                        uri: tabs.url("scripts/a.rs2"),
+                    },
+                    position: at,
+                },
+                work_done_progress_params: WorkDoneProgressParams::default(),
+                partial_result_params: PartialResultParams::default(),
+                context: ReferenceContext {
+                    include_declaration: false,
+                },
+            })
+            .await
+            .expect("references must not fail")
+            .unwrap_or_default();
+        assert!(
+            references
+                .iter()
+                .any(|l| l.uri == tabs.url("scripts/a.rs2")),
+            "the reference in the file the request named: {references:?}"
+        );
+
+        // Completion. `~` reads the PROC trie and never needed the active
+        // cache, so it is the control; `$` reads the file's own block scope
+        // out of it, so it is the one that was dead.
+        let tilde = tabs
+            .completion_labels(
+                "scripts/a.rs2",
+                utf16_position_after(TAB_A_RS2, 1, "~"),
+                "~",
+            )
+            .await
+            .unwrap_or_default();
+        assert!(
+            tilde.contains(&"shared_proc".to_string()),
+            "`~` offers the PROC trie: {tilde:?}"
+        );
+        let dollar = tabs
+            .completion_labels(
+                "scripts/a.rs2",
+                utf16_position_after(TAB_A_RS2, 1, "$"),
+                "$",
+            )
+            .await
+            .unwrap_or_default();
+        assert!(
+            dollar.contains(&"count".to_string()),
+            "`$` offers this file's own locals: {dollar:?}"
+        );
+    }
+
+    /// The close variant: `didClose` leaves *no* active document at all
+    /// (there is no notification saying which tab the user moved to), so every
+    /// other open file was dead until it was touched.
+    #[tokio::test]
+    async fn a_request_activates_a_file_when_nothing_is_active() {
+        let tabs = Tabs::open().await;
+        tabs.backend()
+            .did_close(DidCloseTextDocumentParams {
+                text_document: TextDocumentIdentifier {
+                    uri: tabs.url("scripts/b.rs2"),
+                },
+            })
+            .await;
+        assert_eq!(
+            tabs.active_document().await,
+            None,
+            "a close names no successor"
+        );
+
+        let hover = tabs
+            .hover_at("scripts/a.rs2", utf16_position(TAB_A_RS2, 1, "shared_proc"))
+            .await
+            .expect("the remaining open document must still answer");
+        assert!(
+            hover_markdown(&hover).contains("**PROC**\u{2002}shared_proc"),
+            "{hover:?}"
+        );
+        assert_eq!(
+            tabs.active_document().await,
+            Some(tabs.path("scripts/a.rs2"))
+        );
+    }
+
+    /// Semantic tokens are whole-file, so the guard costs the *entire*
+    /// highlighting of the tab the user returned to, not one position.
+    #[tokio::test]
+    async fn semantic_tokens_activate_the_file_they_name() {
+        let tabs = Tabs::open().await;
+        let full = tabs
+            .backend()
+            .semantic_tokens_full(SemanticTokensParams {
+                work_done_progress_params: WorkDoneProgressParams::default(),
+                partial_result_params: PartialResultParams::default(),
+                text_document: TextDocumentIdentifier {
+                    uri: tabs.url("scripts/a.rs2"),
+                },
+            })
+            .await
+            .expect("semantic tokens must not fail")
+            .expect("a result");
+        let tokens = match full {
+            SemanticTokensResult::Tokens(tokens) => tokens,
+            other => panic!("full must answer with tokens: {other:?}"),
+        };
+        assert!(
+            !tokens.data.is_empty(),
+            "the file the request names must be tokenized"
+        );
+
+        // The delta half is served from the same cache and takes the same
+        // activation; an unknown previous id falls back to the full response.
+        let tabs = Tabs::open().await;
+        let delta = tabs
+            .backend()
+            .semantic_tokens_full_delta(SemanticTokensDeltaParams {
+                work_done_progress_params: WorkDoneProgressParams::default(),
+                partial_result_params: PartialResultParams::default(),
+                text_document: TextDocumentIdentifier {
+                    uri: tabs.url("scripts/a.rs2"),
+                },
+                previous_result_id: "not-a-result-id".to_string(),
+            })
+            .await
+            .expect("semantic tokens delta must not fail")
+            .expect("a result");
+        match delta {
+            SemanticTokensFullDeltaResult::Tokens(tokens) => {
+                assert!(!tokens.data.is_empty(), "the fallback full response");
+            }
+            other => panic!("an unknown previous id falls back to full: {other:?}"),
+        }
+    }
+
+    /// Activation is for files this server actually indexes and the client
+    /// actually has open. Everything else — a document that was never opened,
+    /// an unmonitored suffix, a `.jm2` (whose features never read the active
+    /// cache) — must leave the active document exactly where it was.
+    #[tokio::test]
+    async fn activation_leaves_unmonitored_and_unopened_files_alone() {
+        let tabs = Tabs::open().await;
+        let b = Some(tabs.path("scripts/b.rs2"));
+
+        // Never opened: the features refuse it anyway (no buffer), and it must
+        // not steal the active document from the tab that has one.
+        tabs.hover_at(
+            "scripts/shared.rs2",
+            Position {
+                line: 1,
+                character: 7,
+            },
+        )
+        .await;
+        assert_eq!(tabs.active_document().await, b, "an unopened file");
+
+        // A `.jm2` is not monitored, and its hover/definition branch reads the
+        // map model rather than the active cache.
+        tabs.did_open("maps/m50_50.jm2", "==== MAP ====\n0 0 0 : h0\n", "jm2")
+            .await;
+        // The open itself makes the map active — that is `did_open`'s job, not
+        // activation's — so put a script back in front before asking.
+        tabs.hover_at(
+            "scripts/b.rs2",
+            Position {
+                line: 0,
+                character: 7,
+            },
+        )
+        .await;
+        assert_eq!(tabs.active_document().await, b);
+        tabs.hover_at(
+            "maps/m50_50.jm2",
+            Position {
+                line: 1,
+                character: 0,
+            },
+        )
+        .await;
+        assert_eq!(
+            tabs.active_document().await,
+            b,
+            "a map request must not re-point the active document"
+        );
     }
 }

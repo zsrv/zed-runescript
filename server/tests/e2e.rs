@@ -412,6 +412,60 @@ fn hover_definition_and_references_over_the_wire() {
     client.shutdown();
 }
 
+/// **The user's exact scenario, over the wire.**
+///
+/// Two tabs open; the user goes back to the first one and hovers. LSP has no
+/// "the user switched tabs" notification, so nothing since the second
+/// `didOpen` has told the server which file is in front of the user — and the
+/// server used to answer nothing at all for the first file until it was edited
+/// or reopened. The request itself is the signal.
+#[test]
+fn hovering_the_first_of_two_open_files_answers() {
+    let fixture = Fixture::builder()
+        .file("engine.rs2", ENGINE_RS2)
+        .file("script.pack", "0=inv_add\n1=npc_add\n2=mes\n")
+        .file("scripts/a.rs2", A_RS2)
+        .file("scripts/b.rs2", B_RS2)
+        .build();
+    let mut client = Client::spawn();
+    client.initialize(fixture.root());
+    await_scan(&mut client);
+
+    // Two tabs, in order. `b.rs2` is the last document the client named.
+    let a = client.open(&fixture.path("scripts/a.rs2"), A_RS2, "runescript");
+    let _b = client.open(&fixture.path("scripts/b.rs2"), B_RS2, "runescript");
+
+    // Back to the first tab. The server processes one message at a time, so
+    // both opens are done; nothing but this request says which file is live.
+    let hover = client.request(
+        "textDocument/hover",
+        text_position(&a, position_of(A_RS2, 2, "inv_add")),
+    );
+    let markdown = hover
+        .pointer("/contents/value")
+        .and_then(|v| v.as_str())
+        .unwrap_or_else(|| panic!("no hover in the tab the user returned to: {hover}"));
+    assert!(
+        markdown.contains("**COMMAND**\u{2002}inv_add"),
+        "{markdown}"
+    );
+
+    // Whole-file features come back with it.
+    let tokens = client.request(
+        "textDocument/semanticTokens/full",
+        serde_json::json!({ "textDocument": { "uri": a } }),
+    );
+    let data = tokens
+        .pointer("/data")
+        .and_then(|d| d.as_array())
+        .unwrap_or_else(|| panic!("no semantic tokens: {tokens}"));
+    assert!(!data.is_empty(), "the returned-to tab must be highlighted");
+
+    let stderr = client.stderr();
+    assert!(!stderr.contains("panicked"), "server panicked:\n{stderr}");
+    client.shutdown();
+}
+
 #[test]
 fn did_open_no_crash() {
     let fixture = Fixture::builder()

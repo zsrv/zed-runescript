@@ -452,6 +452,15 @@ fn a_file_that_is_not_the_active_one_answers_nothing() {
     // Every active-file getter refuses another file's position (Task 4
     // ruling); the features degrade to nothing rather than to another file's
     // matches.
+    //
+    // **This is a statement about this layer, and it stays true.** The
+    // handlers above it now activate the file a request names before serving
+    // it (`Backend::ensure_active_document`), so a user never *sees* this
+    // answer any more — but the guard it pins is what makes that activation
+    // safe rather than redundant, and weakening it would let a request that
+    // was not activated (an unopened file, a `.jm2`) read another file's
+    // structure. `backend::tests::a_request_activates_the_file_it_names` pins
+    // the handler-level behaviour.
     let fixture = Fixture::build();
     let world = fixture.scanned("scripts/b.rs2");
     let uri = fixture.url("scripts/a.rs2");
