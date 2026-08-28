@@ -25,7 +25,7 @@ pub const TIMEOUT: Duration = Duration::from_secs(20);
 /// Builder for a throwaway on-disk workspace.
 ///
 /// ```ignore
-/// let fixture = Fixture::new()
+/// let fixture = Fixture::builder()
 ///     .file("engine.rs2", "[command,foo](int $a)(int)\n")
 ///     .file("script.pack", "")
 ///     .build();
@@ -39,7 +39,7 @@ pub struct Fixture {
 }
 
 impl Fixture {
-    pub fn new() -> FixtureBuilder {
+    pub fn builder() -> FixtureBuilder {
         FixtureBuilder { files: Vec::new() }
     }
 

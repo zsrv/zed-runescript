@@ -6,7 +6,7 @@ use harness::{Client, Fixture};
 
 #[test]
 fn initialize_roundtrip() {
-    let fixture = Fixture::new().build();
+    let fixture = Fixture::builder().build();
     let mut client = Client::spawn();
     let result = client.initialize(fixture.root());
 
@@ -39,7 +39,7 @@ fn initialize_roundtrip() {
 /// `initializationOptions` (Z§B).
 #[test]
 fn startup_registers_watchers_and_scans_the_workspace() {
-    let fixture = Fixture::new()
+    let fixture = Fixture::builder()
         .file(
             "engine.rs2",
             "[command,inv_add](inv $inv, obj $obj, int $count)(int)\n",
@@ -157,7 +157,7 @@ fn startup_registers_watchers_and_scans_the_workspace() {
 /// A watched-file change outside any open buffer must be picked up.
 #[test]
 fn watched_file_change_is_rebuilt() {
-    let fixture = Fixture::new()
+    let fixture = Fixture::builder()
         .file("engine.rs2", "[command,inv_add](int $count)(int)\n")
         .file("script.pack", "0=inv_add\n")
         .file(
@@ -283,7 +283,7 @@ fn hover_at(client: &mut Client, uri: &str, position: serde_json::Value) -> serd
 
 #[test]
 fn hover_definition_and_references_over_the_wire() {
-    let fixture = Fixture::new()
+    let fixture = Fixture::builder()
         .file("engine.rs2", ENGINE_RS2)
         .file("script.pack", "0=inv_add\n1=npc_add\n2=mes\n")
         .file("scripts/a.rs2", A_RS2)
@@ -414,7 +414,7 @@ fn hover_definition_and_references_over_the_wire() {
 
 #[test]
 fn did_open_no_crash() {
-    let fixture = Fixture::new()
+    let fixture = Fixture::builder()
         .file(
             "engine.rs2",
             "[command,inv_add](inv $inv, obj $obj, int $count)(int)\n",
@@ -452,7 +452,7 @@ fn did_open_no_crash() {
 /// for `b.rs2` is empty — without `b.rs2` ever being re-matched.
 #[test]
 fn a_new_declaration_retracts_a_published_diagnostic() {
-    let fixture = Fixture::new()
+    let fixture = Fixture::builder()
         .file(
             "engine.rs2",
             "[command,inv_add](inv $inv, obj $obj, int $count)(int)\n",
@@ -542,7 +542,7 @@ const SIGNATURE_INV: &str = "[vault]\nstock1=bones,\n";
 
 /// The fixture both Task 9 e2e tests index.
 fn task9_fixture() -> Fixture {
-    Fixture::new()
+    Fixture::builder()
         .file(
             "engine.rs2",
             "[command,inv_add](inv $inv, obj $obj, int $count)(int)\n[command,noop_cmd]()\n",
@@ -816,7 +816,7 @@ return(~a_proc($n));
 ";
 
 fn rename_fixture() -> Fixture {
-    Fixture::new()
+    Fixture::builder()
         .file("engine.rs2", RENAME_ENGINE_RS2)
         .file("script.pack", "0=sound_synth\n1=midi_song\n")
         .file("scripts/a.rs2", RENAME_A_RS2)
@@ -981,7 +981,7 @@ const M50_50_JM2: &str = "\
 /// the map hover/definition branch no longer asks for it (controller ruling —
 /// see `features::hover::hover`).
 fn map_fixture() -> Fixture {
-    Fixture::new()
+    Fixture::builder()
         .file("data/loc.pack", "4=willow_tree\n")
         .file("data/willow_tree.loc", "[willow_tree]\nname=Willow tree\n")
         .file("data/npc.pack", "7=goblin\n")
@@ -1130,7 +1130,7 @@ recol1s=8256
 /// `stock1=` line is an `invManager` decoration.
 #[test]
 fn colours_and_inlay_hints_over_the_wire() {
-    let fixture = Fixture::new()
+    let fixture = Fixture::builder()
         .file("data/shop.inv", SHOP_INV)
         .file("data/inv.pack", "0=shop_inv\n")
         .build();
@@ -1202,7 +1202,7 @@ fn colours_and_inlay_hints_over_the_wire() {
 #[test]
 fn semantic_tokens_full_then_delta_over_the_wire() {
     const TREES_LOC: &str = "[oak_tree]\nname=Oak tree\n";
-    let fixture = Fixture::new()
+    let fixture = Fixture::builder()
         .file("data/trees.loc", TREES_LOC)
         .file("data/loc.pack", "0=oak_tree\n")
         .build();
