@@ -608,7 +608,7 @@ pub fn split_loc_model_reference(name: &str, project: &ProjectFiles) -> Option<(
 }
 
 /// `hasShapeFile` — `modelUtils.ts:19-24`.
-fn has_shape_file(base: &str, project: &ProjectFiles) -> bool {
+pub fn has_shape_file(base: &str, project: &ProjectFiles) -> bool {
     MODEL_SUFFIXES
         .chars()
         .any(|suffix| project.exists(&format!("{base}_{suffix}.ob2")))

@@ -30,6 +30,63 @@ pub type RefRange = (u32, u32, u32);
 /// two halves so no separator can ever be ambiguous.
 pub type IdentifierKey = (String, MatchTypeId);
 
+/// One single-line text edit, in the **byte** columns the cache stores —
+/// `LineEdit` (`identifierCache.ts:284`).
+///
+/// The reference's edits are VS Code `TextEdit`s, whose columns are UTF-16;
+/// this cache keys everything by byte offset, so [`IdentifierCache::apply_text_edits`]
+/// is handed the byte-domain twin of the edit that went out on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineEdit {
+    pub line: u32,
+    /// First byte replaced.
+    pub start: u32,
+    /// One past the last byte replaced.
+    pub end: u32,
+    /// Length in bytes of the replacement text.
+    pub new_len: u32,
+}
+
+impl LineEdit {
+    /// `edit.newLen - edit.oldLen` — `identifierCache.ts:292-293`.
+    fn delta(&self) -> i64 {
+        i64::from(self.new_len) - i64::from(self.end - self.start)
+    }
+}
+
+/// `adjustEncodedReference` — `identifierCache.ts:305-327`.
+///
+/// `edits` must be the edits on this range's own line, sorted by start column.
+fn adjust_range(range: RefRange, edits: &[LineEdit]) -> RefRange {
+    let (line, start, end) = range;
+    if edits.is_empty() {
+        return range;
+    }
+    let end_exclusive = end + 1;
+    let mut delta: i64 = 0;
+    for edit in edits {
+        // Entirely before the reference: it just shifts.
+        if edit.end <= start {
+            delta += edit.delta();
+            continue;
+        }
+        // Entirely after it: nothing left to apply.
+        if edit.start >= end_exclusive {
+            break;
+        }
+        // Overlapping — the reference *is* what was replaced, so it takes the
+        // edit's extent (`:321-323`).
+        let new_start = i64::from(edit.start) + delta;
+        let new_end = new_start + i64::from(edit.new_len) - 1;
+        return (line, new_start.max(0) as u32, new_end.max(0) as u32);
+    }
+    (
+        line,
+        (i64::from(start) + delta).max(0) as u32,
+        (i64::from(end) + delta).max(0) as u32,
+    )
+}
+
 /// One entry of `signature.params` — `src/types.ts:113`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SigParam {
@@ -423,6 +480,60 @@ impl IdentifierCache {
         }
 
         self.map.get(&new_key)
+    }
+
+    /// `applyTextEdits` — `identifierCache.ts:329-352`.
+    ///
+    /// The rename fast path: rather than reparsing every file a rename
+    /// touched, the encoded references of that file are shifted by the edits
+    /// that were made to it, so the cache is correct the moment the client is
+    /// handed the edit.
+    ///
+    /// Left deferred by Task 4, which had no caller for it.
+    pub fn apply_text_edits(&mut self, path: &Path, edits: &[LineEdit]) {
+        let Some(entry) = self.files.get(path) else {
+            return;
+        };
+        if edits.is_empty() {
+            return;
+        }
+        // `getLineEdits` (`:286-303`): grouped by line, each group sorted by
+        // start column — the loop in `adjust_range` walks them in order.
+        let mut by_line: HashMap<u32, Vec<LineEdit>> = HashMap::new();
+        for edit in edits {
+            by_line.entry(edit.line).or_default().push(*edit);
+        }
+        for line in by_line.values_mut() {
+            line.sort_by_key(|edit| edit.start);
+        }
+
+        let keys: BTreeSet<IdentifierKey> = entry
+            .declarations
+            .iter()
+            .chain(entry.references.iter())
+            .cloned()
+            .collect();
+        for key in keys {
+            let Some(identifier) = self.map.get_mut(&key) else {
+                continue;
+            };
+            if let Some((decl_path, decl_range)) = &mut identifier.declaration {
+                if decl_path == path {
+                    *decl_range = adjust_range(
+                        *decl_range,
+                        by_line.get(&decl_range.0).map_or(&[][..], Vec::as_slice),
+                    );
+                }
+            }
+            if let Some(refs) = identifier.references.get_mut(path) {
+                *refs = refs
+                    .iter()
+                    .map(|range| {
+                        adjust_range(*range, by_line.get(&range.0).map_or(&[][..], Vec::as_slice))
+                    })
+                    .collect();
+            }
+        }
     }
 
     /// `getIdentifiersByMatchId` — `identifierCache.ts:246-252`.

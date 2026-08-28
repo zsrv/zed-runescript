@@ -766,3 +766,159 @@ fn signature_help_over_the_wire() {
     assert!(!stderr.contains("panicked"), "server panicked:\n{stderr}");
     client.shutdown();
 }
+
+// ---------------------------------------------------------------------------
+// Task 10 — rename, file renames and willRenameFiles (V§8, Z§B)
+// ---------------------------------------------------------------------------
+
+const RENAME_ENGINE_RS2: &str = "\
+[command,sound_synth](synth $synth, int $loops, int $delay)
+[command,midi_song](midi $midi)
+";
+const RENAME_A_RS2: &str = "[proc,a_proc](int $count)(int)\nreturn($count);\n";
+const RENAME_B_RS2: &str = "\
+[proc,b_proc](int $n)(int)
+sound_synth(fanfare, 1, 0);
+midi_song(jingle);
+return(~a_proc($n));
+";
+
+fn rename_fixture() -> Fixture {
+    Fixture::new()
+        .file("engine.rs2", RENAME_ENGINE_RS2)
+        .file("script.pack", "0=sound_synth\n1=midi_song\n")
+        .file("scripts/a.rs2", RENAME_A_RS2)
+        .file("scripts/b.rs2", RENAME_B_RS2)
+        .file("data/fanfare.synth", "")
+        .file("data/jingle.mid", "")
+        .build()
+}
+
+#[test]
+fn rename_over_the_wire() {
+    let fixture = rename_fixture();
+    let mut client = Client::spawn();
+    client.initialize(fixture.root());
+    await_scan(&mut client);
+    let b = client.open(&fixture.path("scripts/b.rs2"), RENAME_B_RS2, "runescript");
+
+    // prepareRename answers with the word range and the normalized word.
+    let prepared = client.request(
+        "textDocument/prepareRename",
+        text_position(&b, position_of(RENAME_B_RS2, 3, "a_proc")),
+    );
+    assert_eq!(
+        prepared.get("placeholder").and_then(|p| p.as_str()),
+        Some("a_proc"),
+        "{prepared}"
+    );
+    assert_eq!(
+        prepared.pointer("/range/start"),
+        Some(&position_of(RENAME_B_RS2, 3, "a_proc")),
+        "{prepared}"
+    );
+
+    // A COMMAND is refused, with the reference's message verbatim.
+    let refused = client.request_raw(
+        "textDocument/prepareRename",
+        text_position(&b, position_of(RENAME_B_RS2, 1, "sound_synth")),
+    );
+    assert_eq!(
+        refused.pointer("/error/message").and_then(|m| m.as_str()),
+        Some("COMMAND renaming not supported"),
+        "{refused}"
+    );
+
+    // A proc rename: text edits in both files, no resource operations.
+    let edit = client.request(
+        "textDocument/rename",
+        serde_json::json!({
+            "textDocument": { "uri": b },
+            "position": position_of(RENAME_B_RS2, 3, "a_proc"),
+            "newName": "c_proc",
+        }),
+    );
+    let changes = edit
+        .get("documentChanges")
+        .and_then(|c| c.as_array())
+        .unwrap_or_else(|| panic!("rename must answer with documentChanges: {edit}"));
+    assert_eq!(changes.len(), 2, "{edit}");
+    assert_eq!(
+        changes[0].pointer("/textDocument/uri").and_then(|u| u.as_str()),
+        Some(fixture.uri("scripts/a.rs2").as_str()),
+        "{edit}"
+    );
+    assert_eq!(
+        changes[0].pointer("/edits/0/newText").and_then(|t| t.as_str()),
+        Some("c_proc"),
+        "{edit}"
+    );
+
+    // A synth rename carries the file rename as a resource operation, after
+    // every text edit (Zed applies documentChanges in order).
+    let edit = client.request(
+        "textDocument/rename",
+        serde_json::json!({
+            "textDocument": { "uri": b },
+            "position": position_of(RENAME_B_RS2, 1, "fanfare"),
+            "newName": "victory",
+        }),
+    );
+    let changes = edit
+        .get("documentChanges")
+        .and_then(|c| c.as_array())
+        .unwrap_or_else(|| panic!("rename must answer with documentChanges: {edit}"));
+    assert_eq!(changes.len(), 2, "{edit}");
+    assert!(changes[0].get("textDocument").is_some(), "{edit}");
+    assert_eq!(
+        changes[1].get("kind").and_then(|k| k.as_str()),
+        Some("rename"),
+        "{edit}"
+    );
+    assert_eq!(
+        changes[1].get("oldUri").and_then(|u| u.as_str()),
+        Some(fixture.uri("data/fanfare.synth").as_str()),
+        "{edit}"
+    );
+    assert_eq!(
+        changes[1].get("newUri").and_then(|u| u.as_str()),
+        Some(fixture.uri("data/victory.synth").as_str()),
+        "{edit}"
+    );
+
+    // willRenameFiles: the client is moving the file itself, so the answer is
+    // the reference rewrites only.
+    let edit = client.request(
+        "workspace/willRenameFiles",
+        serde_json::json!({
+            "files": [{
+                "oldUri": fixture.uri("data/jingle.mid"),
+                "newUri": fixture.uri("data/chime.mid"),
+            }],
+        }),
+    );
+    let changes = edit
+        .get("documentChanges")
+        .and_then(|c| c.as_array())
+        .unwrap_or_else(|| panic!("willRenameFiles must answer with documentChanges: {edit}"));
+    assert_eq!(changes.len(), 1, "{edit}");
+    assert_eq!(
+        changes[0].pointer("/textDocument/uri").and_then(|u| u.as_str()),
+        Some(b.as_str()),
+        "{edit}"
+    );
+    assert_eq!(
+        changes[0].pointer("/edits/0/newText").and_then(|t| t.as_str()),
+        Some("chime"),
+        "{edit}"
+    );
+    assert_eq!(
+        changes[0].pointer("/edits/0/range/start"),
+        Some(&position_of(RENAME_B_RS2, 2, "jingle")),
+        "{edit}"
+    );
+
+    let stderr = client.stderr();
+    assert!(!stderr.contains("panicked"), "server panicked:\n{stderr}");
+    client.shutdown();
+}

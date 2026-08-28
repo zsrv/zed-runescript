@@ -10,8 +10,8 @@ pub mod project_files;
 pub use active_file::{ActiveFileCache, Item};
 pub use completion::CompletionCache;
 pub use identifiers::{
-    FileIdentifiers, Identifier, IdentifierCache, IdentifierKey, RefRange, ReferenceSite, SigParam,
-    Signature,
+    FileIdentifiers, Identifier, IdentifierCache, IdentifierKey, LineEdit, RefRange, ReferenceSite,
+    SigParam, Signature,
 };
 pub use ids::IdCache;
 pub use line_reference::{find_match_in_range, DataRange, LineReferenceCache};

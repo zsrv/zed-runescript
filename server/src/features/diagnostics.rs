@@ -34,13 +34,15 @@
 //! * the suspend/flush machinery (`diagnostics.ts:25-26, 59-68, 100, 118,
 //!   151-170`). Every one of its guards asks `renameTracking` whether a rename
 //!   is mid-flight, so that the intermediate states of a multi-file rename do
-//!   not flash warnings at the user. There is no rename provider yet; the hooks
-//!   below are where `suspendDiagnosticsUpdates` would gate, and Task 10 owns
-//!   the decision.
+//!   not flash warnings at the user. Task 10 landed the rename half of it —
+//!   see [`DiagnosticsStore::suppress_rename`] and [`Inner::held`] — but not
+//!   the `suspendDiagnosticsUpdates` depth counter, which in the reference
+//!   exists only to batch the rename-driven rebuilds it drives itself.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use tower_lsp::lsp_types::{Diagnostic, DiagnosticSeverity, Position, Range, Url};
 
@@ -52,6 +54,9 @@ use crate::types::{all_match_types, match_type, MatchTypeId};
 
 /// `newDiagnostic.source = 'runescript'` — `diagnostics.ts:91`.
 pub const SOURCE: &str = "runescript";
+
+/// `diagnosticsSuppressionMs` — `renameTracking.ts:14`.
+pub const SUPPRESSION_WINDOW: Duration = Duration::from_millis(15_000);
 
 /// One diagnostic in the coordinates the caches speak: `(line, start, end)`
 /// with `end` **inclusive**, byte columns.
@@ -205,6 +210,22 @@ struct Inner {
     unknown_files: HashMap<String, ByFile>,
     /// Files whose published set changed since the last drain.
     dirty: BTreeSet<PathBuf>,
+    /// `pendingDiagnostics` — `diagnostics.ts:26`: what a rebuild produced
+    /// while a rename was in flight, held back until the window closes.
+    ///
+    /// **Adaptation.** The reference holds the *match results* and re-runs the
+    /// whole check when the window closes (`:60, :151-170`); it can, because it
+    /// drives those rebuilds itself. Nothing drives a rebuild here, so what is
+    /// held is the finished diagnostics — built from those very matches, so the
+    /// flush publishes exactly what the reference's re-run would.
+    held: HashMap<PathBuf, Vec<RawDiagnostic>>,
+    /// `suppressedMatchTypeIds` — `renameTracking.ts:11`.
+    suppressed: BTreeSet<MatchTypeId>,
+    /// When [`Inner::suppressed`] lapses — `renameTracking.ts:118-122`.
+    suppress_until: Option<Instant>,
+    /// The files the in-flight rename edited and has not seen rebuilt yet
+    /// (`pendingRenameFiles`, `renameTracking.ts:5`).
+    awaiting: BTreeSet<PathBuf>,
 }
 
 impl Inner {
@@ -231,6 +252,11 @@ impl Inner {
     /// `removeDiagnostics` — `diagnostics.ts:206-213`: drop every published
     /// warning whose range is one of `ranges`.
     fn remove_ranges(&mut self, path: &Path, ranges: &[RefRange]) {
+        // A held set is a publish that has not happened yet, so a retraction
+        // has to reach it too or it would surface stale on the flush.
+        if let Some(held) = self.held.get_mut(path) {
+            held.retain(|diagnostic| !ranges.contains(&diagnostic.range));
+        }
         let Some(list) = self.published.get_mut(path) else {
             return;
         };
@@ -266,6 +292,69 @@ impl Inner {
     fn forget_keys_for(&mut self, path: &Path) {
         forget_file(&mut self.unknown_identifiers, path);
         forget_file(&mut self.unknown_files, path);
+    }
+
+    /// `beginRenameSuppression` — `renameTracking.ts:114-123`.
+    fn suppress_rename(&mut self, match_ids: &[MatchTypeId], paths: &[PathBuf]) {
+        if match_ids.is_empty() {
+            return;
+        }
+        self.suppressed.extend(match_ids.iter().copied());
+        self.awaiting.extend(paths.iter().cloned());
+        self.suppress_until = Some(Instant::now() + SUPPRESSION_WINDOW);
+    }
+
+    /// Whether the window is still open, closing it if the timer has run out.
+    fn suppressing(&mut self) -> bool {
+        match self.suppress_until {
+            Some(deadline) if deadline > Instant::now() => true,
+            Some(_) => {
+                self.end_suppression();
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// `shouldSuppressDiagnosticsForKey` — `renameTracking.ts:90-96`.
+    ///
+    /// **Correction.** The reference tests `identifierKey.endsWith(matchTypeId)`
+    /// on the concatenated key, which also matches an identifier whose *name*
+    /// happens to end in the id (`my_procPROC` vs a key for a name literally
+    /// called `my_proc`… and, less absurdly, `LABEL` inside `WALKTRIGGER`-free
+    /// ids). This port's keys keep the two halves apart, so the test is exact.
+    fn suppressing_key(&mut self, key: &IdentifierKey) -> bool {
+        self.suppressing() && self.suppressed.contains(&key.1)
+    }
+
+    /// `endRenameSuppression` — `renameTracking.ts:98-108`, plus the flush of
+    /// everything the window held back (`diagnostics.ts:151-170`).
+    fn end_suppression(&mut self) {
+        self.suppressed.clear();
+        self.suppress_until = None;
+        self.awaiting.clear();
+        for (path, diagnostics) in std::mem::take(&mut self.held) {
+            self.publish(&path, diagnostics);
+        }
+    }
+
+    /// One of the rename's files came back rebuilt. Once the last one has, the
+    /// workspace is consistent again and the window closes early — the
+    /// reference does the same at the end of `rebuildRenamedFiles`
+    /// (`eventHandlers.ts:281-283`).
+    fn note_rebuilt(&mut self, path: &Path) {
+        if !self.suppressing() {
+            return;
+        }
+        self.awaiting.remove(path);
+        if self.awaiting.is_empty() {
+            self.end_suppression();
+        }
+    }
+
+    /// Hold a file's diagnostics back instead of publishing them.
+    fn hold(&mut self, path: &Path, diagnostics: Vec<RawDiagnostic>) {
+        self.held.insert(path.to_path_buf(), diagnostics);
     }
 }
 
@@ -408,6 +497,13 @@ impl RebuildObserver for Diagnostics {
             inner.publish(path, Vec::new());
             return;
         }
+        // `shouldSuppressDiagnostics` — `renameTracking.ts:85-88`, asked
+        // before the rebuild so that this file's own arrival cannot close the
+        // window it is being judged against.
+        let suppressed = inner.suppressing()
+            && matches
+                .iter()
+                .any(|result| inner.suppressed.contains(&result.context.match_type));
         drop(inner);
 
         let built = build(matches, cx);
@@ -418,7 +514,14 @@ impl RebuildObserver for Diagnostics {
         for (key, range) in built.file_keys {
             cache_range(&mut inner.unknown_files, key, path, range);
         }
-        inner.publish(path, built.diagnostics);
+        // This file is one the rename edited; with the last of them rebuilt,
+        // the window closes and everything it held goes out.
+        inner.note_rebuilt(path);
+        if suppressed && inner.suppressing() {
+            inner.hold(path, built.diagnostics);
+        } else {
+            inner.publish(path, built.diagnostics);
+        }
     }
 
     /// `handleFileUpdate`'s added half — `diagnostics.ts:122-129`.
@@ -427,7 +530,7 @@ impl RebuildObserver for Diagnostics {
         // setting nor the gate (`:99-101`), so with diagnostics disabled it
         // still writes into a collection nothing else is maintaining. Every
         // path into the store honours the setting here.
-        if !cx.diagnostics_enabled {
+        if !cx.diagnostics_enabled || self.lock().suppressing_key(key) {
             return;
         }
         self.retract_identifier(key);
@@ -435,7 +538,9 @@ impl RebuildObserver for Diagnostics {
 
     /// `handleFileUpdate`'s removed half — `diagnostics.ts:131-148`.
     fn on_declaration_removed(&self, key: &IdentifierKey, cx: &RebuildContext<'_>) {
-        if !cx.diagnostics_enabled {
+        // `:118-120` — a rename's own added/removed declarations are exactly
+        // the churn the window exists to hide.
+        if !cx.diagnostics_enabled || self.lock().suppressing_key(key) {
             return;
         }
         // `:133-134` — the identifier survives its declaration as long as
@@ -528,6 +633,11 @@ impl DiagnosticsStore for Diagnostics {
 
     fn drain(&self) -> Vec<(PathBuf, Vec<RawDiagnostic>)> {
         let mut inner = self.lock();
+        // The window has no timer of its own: it is closed by the next thing
+        // that asks, which is either a rebuild or this. Nothing here may block
+        // or spawn, and a background timer would need the world lock to be of
+        // any use.
+        inner.suppressing();
         let dirty = std::mem::take(&mut inner.dirty);
         dirty
             .into_iter()
@@ -536,6 +646,10 @@ impl DiagnosticsStore for Diagnostics {
                 (path, list)
             })
             .collect()
+    }
+
+    fn suppress_rename(&self, match_ids: &[MatchTypeId], paths: &[PathBuf]) {
+        self.lock().suppress_rename(match_ids, paths);
     }
 }
 

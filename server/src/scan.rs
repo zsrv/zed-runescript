@@ -28,7 +28,7 @@ use crate::gating::advanced_features_enabled_for_type;
 use crate::matching::{match_file, FileMatch, MatchResult};
 use crate::text::{split_lines, DocumentStore};
 use crate::tokenizer::{find_file_exception_words, parse_file, ExceptionTrie, Mode, Trie};
-use crate::types::all_match_types;
+use crate::types::{all_match_types, MatchTypeId};
 
 /// `debounceTimeMs` — `eventHandlers.ts:23`.
 pub const DEBOUNCE_MS: u64 = 150;
@@ -211,6 +211,20 @@ pub trait DiagnosticsStore: Send + Sync {
     /// that is now current — empty for a file whose warnings were all
     /// retracted, which is how a client is told to clear it.
     fn drain(&self) -> Vec<(PathBuf, Vec<RawDiagnostic>)>;
+
+    /// `beginRenameSuppression` — `renameTracking.ts:45-49, 114-123`: while a
+    /// rename is in flight, hold back the diagnostics of every file whose
+    /// matches mention one of `match_ids`.
+    ///
+    /// **A Task 10 extension of the Task 8 seam.** A rename hands the client a
+    /// `WorkspaceEdit` that arrives back as one `didChange` per file, and
+    /// between the first and the last of those the workspace genuinely does
+    /// contain a half-renamed identifier. The reference suppresses that window
+    /// for 15 seconds; `paths` is the file set it also records
+    /// (`registerRenameWorkspaceEdit`, `:16-26`), which is what lets the
+    /// window close as soon as the last of those files has been rebuilt
+    /// instead of waiting the timer out.
+    fn suppress_rename(&self, _match_ids: &[MatchTypeId], _paths: &[PathBuf]) {}
 }
 
 /// The `handleFileUpdate` diff — `diagnostics.ts:102-116`.

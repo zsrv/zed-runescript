@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use tokio::sync::RwLock;
 use tokio::task::JoinHandle;
-use tower_lsp::jsonrpc::Result;
+use tower_lsp::jsonrpc::{self, Result};
 use tower_lsp::lsp_types::*;
 use tower_lsp::{Client, LanguageServer};
 
@@ -111,6 +111,23 @@ impl Backend {
     /// happens after that guard is gone.
     async fn publish_diagnostics(&self) {
         publish_diagnostics(Arc::clone(&self.world), self.client.clone()).await;
+    }
+
+    /// The write phase of a rename: the cache bookkeeping the reference does
+    /// once the edit has gone out (`renameTracking.ts`).
+    ///
+    /// Short, and IO-free by construction — [`features::rename::RenameCommit`]
+    /// holds nothing but names and offsets, all of which were worked out
+    /// before the lock was asked for.
+    async fn commit_rename(&self, commit: features::rename::RenameCommit) {
+        if commit.is_empty() {
+            return;
+        }
+        let world = Arc::clone(&self.world);
+        let _ = tokio::task::spawn_blocking(move || {
+            features::rename::commit(&mut world.blocking_write(), commit);
+        })
+        .await;
     }
 
     /// Run one read-only request against the world.
@@ -431,6 +448,111 @@ impl LanguageServer for Backend {
             .await)
     }
 
+    /// `prepareRename` — V§8. Cache-only, so it runs entirely under the read
+    /// guard; the refusals are the reference's error strings, verbatim.
+    async fn prepare_rename(
+        &self,
+        params: TextDocumentPositionParams,
+    ) -> Result<Option<PrepareRenameResponse>> {
+        let uri = params.text_document.uri;
+        let at = params.position;
+        let world = Arc::clone(&self.world);
+        tokio::task::spawn_blocking(move || {
+            features::rename::prepare_rename(&world.blocking_read(), &uri, at)
+        })
+        .await
+        .map_err(|_| jsonrpc::Error::internal_error())?
+        .map(Some)
+        .map_err(rename_failed)
+    }
+
+    /// `provideRenameEdits` — V§8, in the three phases
+    /// [`features::rename`] documents: plan under the read guard, resolve
+    /// (which reads files) with the guard gone, then the cache bookkeeping
+    /// under the write guard.
+    async fn rename(&self, params: RenameParams) -> Result<Option<WorkspaceEdit>> {
+        let position = params.text_document_position;
+        let uri = position.text_document.uri;
+        let at = position.position;
+        let new_name = params.new_name;
+
+        let world = Arc::clone(&self.world);
+        let plan = tokio::task::spawn_blocking(move || {
+            features::rename::plan(&world.blocking_read(), &uri, at, &new_name)
+        })
+        .await
+        .map_err(|_| jsonrpc::Error::internal_error())?
+        .map_err(rename_failed)?;
+
+        // The guard is gone: this globs the workspace and reads the lines of
+        // every file the client does not have open.
+        let (edit, commit) = tokio::task::spawn_blocking(move || plan.resolve())
+            .await
+            .map_err(|_| jsonrpc::Error::internal_error())?
+            .map_err(rename_failed)?;
+
+        self.commit_rename(commit).await;
+        Ok(Some(edit))
+    }
+
+    /// `workspace/willRenameFiles` — the reverse direction
+    /// (`eventHandlers.ts:188-204`).
+    ///
+    /// Zed sends this *before* it renames the file and applies whatever comes
+    /// back (`lsp_store.rs:10963-11040`), so the answer carries the reference
+    /// rewrites only — never a rename of the file the client is already
+    /// moving. A file the reference would skip, or a collision, produces no
+    /// edit rather than an error: the file rename itself is the user's, and
+    /// failing the request would only make Zed log and carry on regardless.
+    async fn will_rename_files(&self, params: RenameFilesParams) -> Result<Option<WorkspaceEdit>> {
+        let mut edits = Vec::new();
+        for file in params.files {
+            let (Ok(old), Ok(new)) = (
+                Url::parse(&file.old_uri).map_err(drop).and_then(url_path),
+                Url::parse(&file.new_uri).map_err(drop).and_then(url_path),
+            ) else {
+                continue;
+            };
+            let world = Arc::clone(&self.world);
+            let planned = tokio::task::spawn_blocking(move || {
+                features::rename::plan_file_rename(&world.blocking_read(), &old, &new)
+            })
+            .await
+            .map_err(|_| jsonrpc::Error::internal_error())?;
+            let plan = match planned {
+                Ok(Some(plan)) => plan,
+                Ok(None) => continue,
+                Err(message) => {
+                    self.client
+                        .log_message(
+                            MessageType::WARNING,
+                            format!("not updating references for {}: {message}", file.old_uri),
+                        )
+                        .await;
+                    continue;
+                }
+            };
+            let resolved = tokio::task::spawn_blocking(move || plan.resolve())
+                .await
+                .map_err(|_| jsonrpc::Error::internal_error())?;
+            match resolved {
+                Ok((edit, commit)) => {
+                    self.commit_rename(commit).await;
+                    edits.push(edit);
+                }
+                Err(message) => {
+                    self.client
+                        .log_message(
+                            MessageType::WARNING,
+                            format!("not updating references for {}: {message}", file.old_uri),
+                        )
+                        .await;
+                }
+            }
+        }
+        Ok(features::rename::merge(edits))
+    }
+
     async fn did_open(&self, params: DidOpenTextDocumentParams) {
         let doc = params.text_document;
         self.world
@@ -592,6 +714,27 @@ impl LanguageServer for Backend {
         .await;
         self.publish_diagnostics().await;
     }
+}
+
+/// A rename that cannot be performed, as a JSON-RPC error carrying the
+/// reference's message.
+///
+/// `RequestFailed` (`-32803`, LSP 3.17 §"Error Codes") is the code the
+/// specification defines for exactly this: a well-formed request the server
+/// understood and could not carry out. The message is what a client shows the
+/// user, which is why V§8's strings are reproduced verbatim.
+fn rename_failed(message: String) -> jsonrpc::Error {
+    jsonrpc::Error {
+        code: jsonrpc::ErrorCode::ServerError(-32803),
+        message: message.into(),
+        data: None,
+    }
+}
+
+/// A `file:` URL as a path, for the `willRenameFiles` payload — whose URIs are
+/// plain strings, not [`Url`]s.
+fn url_path(uri: Url) -> std::result::Result<PathBuf, ()> {
+    uri.to_file_path()
 }
 
 /// Identify a document by its path suffix, falling back to the client's
