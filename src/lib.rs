@@ -188,8 +188,11 @@ impl zed::Extension for RuneScriptExtension {
             env.extend(extra);
         }
 
-        let command =
-            self.language_server_binary_path(language_server_id, worktree, binary_settings.as_ref());
+        let command = self.language_server_binary_path(
+            language_server_id,
+            worktree,
+            binary_settings.as_ref(),
+        );
         let command = match command {
             Ok(command) => command,
             Err(err) => {

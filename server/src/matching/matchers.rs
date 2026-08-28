@@ -290,8 +290,10 @@ pub(crate) static RUNESCRIPT_FULL: [Matcher; 10] = [
 ];
 
 /// `engines[Engine.Runescript].declarationMatchers` — `matchingEngine.ts:53-56`.
-pub(crate) static RUNESCRIPT_DECLARATIONS: [Matcher; 2] =
-    [matcher!(7500, trigger_matcher), matcher!(8000, command_matcher)];
+pub(crate) static RUNESCRIPT_DECLARATIONS: [Matcher; 2] = [
+    matcher!(7500, trigger_matcher),
+    matcher!(8000, command_matcher),
+];
 
 // --------------------------------------------------------------------------
 // packMatcher — priority 1000
@@ -662,9 +664,10 @@ pub(crate) fn get_config_line_match(ctx: &mut Ctx<'_>, env: &Env<'_>) -> Option<
     if let Some(var_args) = data.var_args {
         if param_index >= var_args.start_index {
             let source: Option<&Identifier> = match var_args.iden_src {
-                IdenSrc::BlockName => env
-                    .active
-                    .block_scope_identifier(env.path, ctx.line_num, env.identifiers),
+                IdenSrc::BlockName => {
+                    env.active
+                        .block_scope_identifier(env.path, ctx.line_num, env.identifiers)
+                }
                 IdenSrc::FirstParam => ctx.words.get(1).and_then(|word| {
                     env.active
                         .item_at(env.path, ctx.line_num, word.start, env.identifiers)

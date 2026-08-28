@@ -181,9 +181,10 @@ fn rename_with_commit(
 fn operations(edit: &WorkspaceEdit) -> Vec<DocumentChangeOperation> {
     match edit.document_changes.clone() {
         Some(DocumentChanges::Operations(ops)) => ops,
-        Some(DocumentChanges::Edits(edits)) => {
-            edits.into_iter().map(DocumentChangeOperation::Edit).collect()
-        }
+        Some(DocumentChanges::Edits(edits)) => edits
+            .into_iter()
+            .map(DocumentChangeOperation::Edit)
+            .collect(),
         None => panic!("a rename must answer with documentChanges, not the legacy changes map"),
     }
 }
@@ -403,8 +404,8 @@ fn renaming_an_obj_leaves_the_cert_prefix_alone() {
     let world = fixture.scanned("scripts/a.rs2");
     let uri = fixture.url("scripts/a.rs2");
 
-    let edit = rename_at(&world, &uri, pos_of(A_RS2, 1, "bones"), "skull")
-        .expect("an obj is renameable");
+    let edit =
+        rename_at(&world, &uri, pos_of(A_RS2, 1, "bones"), "skull").expect("an obj is renameable");
 
     let line = A_RS2.lines().nth(1).expect("line");
     let start = line.find("bones").expect("needle") as u32;
@@ -501,8 +502,8 @@ fn renaming_a_model_renames_every_shape_file_and_re_appends_each_suffix() {
     let world = fixture.scanned("scripts/b.rs2");
     let uri = fixture.url("scripts/b.rs2");
 
-    let edit =
-        rename_at(&world, &uri, pos_of(B_RS2, 2, "willow_a"), "oak").expect("a model is renameable");
+    let edit = rename_at(&world, &uri, pos_of(B_RS2, 2, "willow_a"), "oak")
+        .expect("a model is renameable");
 
     let line = B_RS2.lines().nth(2).expect("line");
     let start = line.find("willow_a").expect("needle") as u32;
@@ -553,8 +554,9 @@ fn renaming_a_component_replaces_the_bare_name_everywhere() {
     let mut world = fixture.scanned("scripts/b.rs2");
     let uri = fixture.url("scripts/b.rs2");
 
-    let (edit, book) = rename_with_commit(&world, &uri, pos_of(B_RS2, 4, "title"), "bank_if:header")
-        .expect("a component is renameable");
+    let (edit, book) =
+        rename_with_commit(&world, &uri, pos_of(B_RS2, 4, "title"), "bank_if:header")
+            .expect("a component is renameable");
 
     let line = B_RS2.lines().nth(4).expect("line");
     let start = line.find("title").expect("needle") as u32;
@@ -620,11 +622,7 @@ fn renaming_an_interface_renames_its_file_and_rewrites_component_prefixes() {
         edits_for(&edit, &uri),
         vec![
             TextEdit {
-                range: range(
-                    3,
-                    interface_start,
-                    interface_start + "bank_if".len() as u32
-                ),
+                range: range(3, interface_start, interface_start + "bank_if".len() as u32),
                 new_text: "vault_if".to_string(),
             },
             TextEdit {

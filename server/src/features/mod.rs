@@ -70,11 +70,7 @@ pub fn request<'a>(world: &'a World, uri: &Url, position: Position) -> Option<Re
 ///
 /// Everything else still goes through [`request`]; there is no path here that
 /// widens the gate for a non-map file.
-pub fn request_ungated<'a>(
-    world: &'a World,
-    uri: &Url,
-    position: Position,
-) -> Option<Request<'a>> {
+pub fn request_ungated<'a>(world: &'a World, uri: &Url, position: Position) -> Option<Request<'a>> {
     let path = uri.to_file_path().ok()?;
     let doc = world.docs.borrow(uri)?;
     let (line, col) = text::from_lsp_position(position, doc);

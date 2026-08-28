@@ -48,5 +48,8 @@ fn compile_grammar(src_dir: &Path, files: &[&str], lib_name: &str) {
     }
 
     build.compile(lib_name);
-    println!("cargo:rerun-if-changed={}", src_dir.join("tree_sitter").display());
+    println!(
+        "cargo:rerun-if-changed={}",
+        src_dir.join("tree_sitter").display()
+    );
 }

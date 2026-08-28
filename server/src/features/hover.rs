@@ -15,8 +15,8 @@
 use tower_lsp::lsp_types::{Hover, HoverContents, MarkupContent, MarkupKind, Position, Url};
 
 use crate::cache::Identifier;
-use crate::matching::factory::build_from_declaration;
 use crate::maps;
+use crate::matching::factory::build_from_declaration;
 use crate::scan::{self, World};
 use crate::text::to_lsp_range;
 use crate::types::{match_type, HoverItem, MatchTypeId};

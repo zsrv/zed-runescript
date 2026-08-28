@@ -81,7 +81,10 @@ mod tests {
             }
         );
         assert_eq!(Settings::from_value(None), Settings::default());
-        assert_eq!(Settings::from_value(Some(&Value::Null)), Settings::default());
+        assert_eq!(
+            Settings::from_value(Some(&Value::Null)),
+            Settings::default()
+        );
         assert_eq!(Settings::from_value(Some(&json!({}))), Settings::default());
     }
 

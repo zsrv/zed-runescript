@@ -445,10 +445,9 @@ fn completion_item_kind(match_id: MatchTypeId) -> CompletionItemKind {
     match match_id {
         MatchTypeId::Constant => CompletionItemKind::CONSTANT,
         MatchTypeId::LocalVar | MatchTypeId::GlobalVar => CompletionItemKind::VARIABLE,
-        MatchTypeId::Queue
-        | MatchTypeId::Command
-        | MatchTypeId::Proc
-        | MatchTypeId::Label => CompletionItemKind::FUNCTION,
+        MatchTypeId::Queue | MatchTypeId::Command | MatchTypeId::Proc | MatchTypeId::Label => {
+            CompletionItemKind::FUNCTION
+        }
         MatchTypeId::Mesanim | MatchTypeId::Enum => CompletionItemKind::ENUM,
         _ => CompletionItemKind::TEXT,
     }

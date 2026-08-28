@@ -52,7 +52,11 @@ fn flo_and_interface_take_the_24_bit_provider_every_other_config_the_recolour_on
         kind.is_rs2_family()
             || matches!(
                 kind,
-                FileKind::Constant | FileKind::Pack | FileKind::Order | FileKind::Opt | FileKind::Jm2
+                FileKind::Constant
+                    | FileKind::Pack
+                    | FileKind::Order
+                    | FileKind::Opt
+                    | FileKind::Jm2
             )
     }) {
         assert_eq!(syntax_for(kind), None, "{kind:?} must have no colours");
@@ -132,7 +136,10 @@ retex1s=1
 ";
     let colors = document_colors(FileKind::Npc, text);
     assert_eq!(
-        colors.iter().map(|c| c.range.start.line).collect::<Vec<_>>(),
+        colors
+            .iter()
+            .map(|c| c.range.start.line)
+            .collect::<Vec<_>>(),
         vec![0, 1],
         "`recol[1-6][sd]` only"
     );
@@ -221,7 +228,11 @@ activeovercolour=654321
 notacolour=ffffff
 ";
     let colors = document_colors(FileKind::Interface, text);
-    assert_eq!(colors.len(), 6, "`notacolour` ends in `colour` and matches too");
+    assert_eq!(
+        colors.len(),
+        6,
+        "`notacolour` ends in `colour` and matches too"
+    );
     assert_eq!(
         colors[0].color,
         Color {

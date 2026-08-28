@@ -293,11 +293,7 @@ impl Client {
 
     /// Wait for a server→client message satisfying `want`, buffering (and
     /// answering) everything else.
-    pub fn wait_for(
-        &mut self,
-        timeout: Duration,
-        want: impl Fn(&Value) -> bool,
-    ) -> Option<Value> {
+    pub fn wait_for(&mut self, timeout: Duration, want: impl Fn(&Value) -> bool) -> Option<Value> {
         if let Some(pos) = self.buffered.iter().position(&want) {
             return self.buffered.remove(pos);
         }

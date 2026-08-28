@@ -261,7 +261,9 @@ pub fn match_file(
     let is_runescript = file.is_rs2_family();
     let engine = request.engine.unwrap_or_else(|| Engine::for_file(&file));
 
-    caches.active.init(request.path.to_path_buf(), request.tokens.to_vec());
+    caches
+        .active
+        .init(request.path.to_path_buf(), request.tokens.to_vec());
 
     // Scripts may be referenced above their own declaration, so every trigger
     // definition line is matched before anything else (`:89-98`).
@@ -274,11 +276,13 @@ pub fn match_file(
         .collect();
     let line_order: Vec<u32> = if is_runescript {
         let is_trigger_line = |line: &u32| {
-            request.lines.get(*line as usize).is_some_and(|text| {
-                text.starts_with('[') && matchers::is_trigger_definition(text)
-            })
+            request
+                .lines
+                .get(*line as usize)
+                .is_some_and(|text| text.starts_with('[') && matchers::is_trigger_definition(text))
         };
-        let (triggers, others): (Vec<u32>, Vec<u32>) = numbered.into_iter().partition(is_trigger_line);
+        let (triggers, others): (Vec<u32>, Vec<u32>) =
+            numbered.into_iter().partition(is_trigger_line);
         triggers.into_iter().chain(others).collect()
     } else {
         numbered
@@ -308,7 +312,8 @@ pub fn match_file(
                 active,
                 project,
             };
-            let Some(result) = match_word(ctx, request.path, engine, request.declarations_only, &env)
+            let Some(result) =
+                match_word(ctx, request.path, engine, request.declarations_only, &env)
             else {
                 continue;
             };

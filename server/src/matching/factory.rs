@@ -90,11 +90,7 @@ pub fn build_from_declaration(
         name,
         context.match_type,
         &context.uri,
-        (
-            context.line.number,
-            context.word.start,
-            context.word.end,
-        ),
+        (context.line.number, context.word.start, context.word.end),
     );
     // `addReference` (`:55-58`) puts the pack id on the identifier when the
     // declaration site is itself recorded as a reference.
@@ -340,10 +336,7 @@ fn returns_comparison_post(identifier: &mut Identifier) {
         .as_ref()
         .map(|signature| signature.returns_text.clone())
         .unwrap_or_default();
-    identifier.comparison_types = returns_text
-        .split(", ")
-        .filter_map(type_from_str)
-        .collect();
+    identifier.comparison_types = returns_text.split(", ").filter_map(type_from_str).collect();
 }
 
 /// `configKeyPostProcessor` — `postProcessors.ts:53-60`.
@@ -384,9 +377,7 @@ fn component_post(identifier: &mut Identifier) {
         // Unreachable: `response()` guarantees the colon for COMPONENT.
         return;
     };
-    identifier.info = Some(format!(
-        "A component of the <b>{interface}</b> interface"
-    ));
+    identifier.info = Some(format!("A component of the <b>{interface}</b> interface"));
     identifier.name = component.to_string();
 }
 

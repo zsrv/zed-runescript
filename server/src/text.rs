@@ -102,8 +102,7 @@ impl DocumentStore {
             // A change for a document we never saw an open for: keep it
             // anyway rather than dropping edits on the floor.
             None => {
-                self.docs
-                    .insert(uri.clone(), Document::new(text, version));
+                self.docs.insert(uri.clone(), Document::new(text, version));
             }
         }
     }

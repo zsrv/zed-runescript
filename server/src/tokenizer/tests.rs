@@ -665,13 +665,8 @@ fn state_snapshot_parse_leaves_the_start_state_untouched() {
     let before = states[1].clone();
     assert!(before.in_string);
 
-    let words = parse_line_with_state_snapshot(
-        &lines[2],
-        2,
-        Mode::Script,
-        &states[1],
-        &Trie::new(),
-    );
+    let words =
+        parse_line_with_state_snapshot(&lines[2], 2, Mode::Script, &states[1], &Trie::new());
     // The line begins inside the string opened on line 1, so its text is
     // string content rather than code.
     assert!(words.iter().all(|w| w.value != "still"));

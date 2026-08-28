@@ -83,8 +83,12 @@ fn a_trigger_line_shows_the_script_header_signature() {
     let text = "[proc,]\n";
     let world = fixture.typing("scripts/typing.rs2", text);
 
-    let help = signature_help(&world, &fixture.url("scripts/typing.rs2"), after(text, 0, "[proc,"))
-        .expect("the trigger signature");
+    let help = signature_help(
+        &world,
+        &fixture.url("scripts/typing.rs2"),
+        after(text, 0, "[proc,"),
+    )
+    .expect("the trigger signature");
     assert_eq!(label(&help), "script [proc,script_name]");
     assert_eq!(
         parameter_labels(&help),
@@ -102,8 +106,12 @@ fn a_bare_bracket_shows_the_generic_script_header_signature() {
     let text = "[]\n";
     let world = fixture.typing("scripts/typing.rs2", text);
 
-    let help = signature_help(&world, &fixture.url("scripts/typing.rs2"), after(text, 0, "["))
-        .expect("the generic trigger signature");
+    let help = signature_help(
+        &world,
+        &fixture.url("scripts/typing.rs2"),
+        after(text, 0, "["),
+    )
+    .expect("the generic trigger signature");
     assert_eq!(label(&help), "script [trigger,value]");
     assert_eq!(
         parameter_labels(&help),
@@ -139,14 +147,12 @@ fn a_header_line_without_a_closing_bracket_has_no_trigger_signature() {
     let text = "[proc,\n";
     let world = fixture.typing("scripts/typing.rs2", text);
 
-    assert!(
-        signature_help(
-            &world,
-            &fixture.url("scripts/typing.rs2"),
-            after(text, 0, "[proc,")
-        )
-        .is_none()
-    );
+    assert!(signature_help(
+        &world,
+        &fixture.url("scripts/typing.rs2"),
+        after(text, 0, "[proc,")
+    )
+    .is_none());
 }
 
 // --------------------------------------------------------------------------
@@ -186,10 +192,7 @@ fn a_config_line_shows_its_key_signature() {
 #[test]
 fn a_vararg_config_key_substitutes_its_first_parameter_name() {
     let fixture = Fixture::build();
-    fixture.write(
-        "data/weight.param",
-        "[weight]\ntype=int\ndefault=0\n",
-    );
+    fixture.write("data/weight.param", "[weight]\ntype=int\ndefault=0\n");
     fixture.write("data/param.pack", "0=weight\n");
     let text = "[goblin]\nname=Goblin\nparam=weight,5\n";
     let world = fixture.typing("data/goblin.npc", text);

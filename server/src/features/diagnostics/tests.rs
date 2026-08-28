@@ -267,7 +267,10 @@ fn removing_a_declaration_injects_the_warning_back_into_every_reference() {
     store.drain();
 
     // The declaration is edited away; `b.rs2` is not re-matched.
-    fixture.write("scripts/a.rs2", "[proc,something_else](int $n)(int)\nreturn($n);\n");
+    fixture.write(
+        "scripts/a.rs2",
+        "[proc,something_else](int $n)(int)\nreturn($n);\n",
+    );
     scan::rebuild_file(&a, &mut world);
 
     let messages = messages(&store, &b);
@@ -420,7 +423,9 @@ fn a_rescan_clears_everything_and_republishes() {
     assert!(messages(&store, &b).is_empty());
     let drained = store.drain();
     assert!(
-        drained.iter().any(|(path, list)| path == &b && list.is_empty()),
+        drained
+            .iter()
+            .any(|(path, list)| path == &b && list.is_empty()),
         "a file that lost its diagnostics must be republished empty: {drained:?}"
     );
 }
@@ -439,7 +444,9 @@ fn the_disabled_setting_publishes_an_empty_list() {
     assert!(messages(&store, &b).is_empty());
     let drained = store.drain();
     assert!(
-        drained.iter().any(|(path, list)| path == &b && list.is_empty()),
+        drained
+            .iter()
+            .any(|(path, list)| path == &b && list.is_empty()),
         "the reference clears the file's diagnostics (`diagnostics.ts:71`): {drained:?}"
     );
 }
@@ -469,7 +476,10 @@ fn the_store_answers_the_hover_suppression_query() {
 
     assert!(world.diagnostic_at(&b, 1, 1), "the word's first column");
     assert!(world.diagnostic_at(&b, 1, 12), "the word's last column");
-    assert!(!world.diagnostic_at(&b, 1, 0), "the `~` is outside the word");
+    assert!(
+        !world.diagnostic_at(&b, 1, 0),
+        "the `~` is outside the word"
+    );
     assert!(!world.diagnostic_at(&b, 1, 13), "one past the word");
     assert!(!world.diagnostic_at(&b, 0, 1), "a different line");
 }
@@ -527,7 +537,10 @@ fn only_changed_files_are_republished() {
     let drained: Vec<PathBuf> = store.drain().into_iter().map(|(path, _)| path).collect();
     assert_eq!(
         drained,
-        vec![fixture.path("maps/maps.pack"), fixture.path("scripts/b.rs2")],
+        vec![
+            fixture.path("maps/maps.pack"),
+            fixture.path("scripts/b.rs2")
+        ],
         "only the files that actually have diagnostics, in path order"
     );
     assert!(store.drain().is_empty(), "draining twice publishes nothing");

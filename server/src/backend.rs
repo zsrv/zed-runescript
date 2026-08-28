@@ -28,9 +28,8 @@ use crate::{SERVER_NAME, SERVER_VERSION};
 /// Completion trigger characters: the union of the reference's runescript
 /// triggers (`$ ^ % ~ @ \` > , [ (` and space) and its config triggers
 /// (`= , \` >`). Routing per file kind happens server-side.
-pub const COMPLETION_TRIGGERS: &[&str] = &[
-    "$", "^", "%", "~", "@", "`", ">", ",", "[", "(", " ", "=",
-];
+pub const COMPLETION_TRIGGERS: &[&str] =
+    &["$", "^", "%", "~", "@", "`", ">", ",", "[", "(", " ", "="];
 
 /// Signature-help triggers: runescript `( , [` plus config `= ,`.
 pub const SIGNATURE_TRIGGERS: &[&str] = &["(", ",", "[", "="];
@@ -88,7 +87,11 @@ impl Backend {
 
     /// The first workspace root, if the client gave us one.
     pub async fn primary_root(&self) -> Option<PathBuf> {
-        self.world.read().await.primary_root().map(Path::to_path_buf)
+        self.world
+            .read()
+            .await
+            .primary_root()
+            .map(Path::to_path_buf)
     }
 
     /// Scan every workspace root, off the async executor.
@@ -367,14 +370,14 @@ pub fn server_capabilities() -> ServerCapabilities {
         // mean re-deriving the relative encoding from a partial token list.
         // `SemanticTokensOptions` rather than the registration form: this
         // server registers statically (Z§B).
-        semantic_tokens_provider: Some(
-            SemanticTokensServerCapabilities::SemanticTokensOptions(SemanticTokensOptions {
+        semantic_tokens_provider: Some(SemanticTokensServerCapabilities::SemanticTokensOptions(
+            SemanticTokensOptions {
                 work_done_progress_options: WorkDoneProgressOptions::default(),
                 legend: features::semantic::legend(),
                 range: None,
                 full: Some(SemanticTokensFullOptions::Delta { delta: Some(true) }),
-            }),
-        ),
+            },
+        )),
         // `resolve_provider` is omitted rather than `Some(false)`: every lens
         // is complete when it is sent, and Zed reads `false` as unsupported.
         code_lens_provider: Some(CodeLensOptions {
@@ -662,10 +665,7 @@ impl LanguageServer for Backend {
             .read_world(move |world| features::semantic::semantic_tokens(world, &held))
             .await;
         Ok(Some(
-            match self
-                .tokens
-                .delta(&uri, &params.previous_result_id, tokens)
-            {
+            match self.tokens.delta(&uri, &params.previous_result_id, tokens) {
                 Ok(delta) => SemanticTokensFullDeltaResult::TokensDelta(delta),
                 Err(full) => SemanticTokensFullDeltaResult::Tokens(full),
             },
@@ -1266,7 +1266,11 @@ mod tests {
                 other => panic!("Zed applies plain string globs per worktree: {other:?}"),
             })
             .collect();
-        assert_eq!(globs.len(), 3, "one file-type glob, one HEAD per root: {globs:?}");
+        assert_eq!(
+            globs.len(),
+            3,
+            "one file-type glob, one HEAD per root: {globs:?}"
+        );
 
         let files = &globs[0];
         for suffix in crate::scan::all_file_types() {
@@ -1282,13 +1286,19 @@ mod tests {
         // worktree scan that unrooted globs are matched against
         // (`lsp_store.rs:3939-3970`).
         assert_eq!(globs[1], "/w/project/.git/HEAD");
-        assert_eq!(globs[2], "/w/other/.git/HEAD", "a trailing slash is not doubled");
+        assert_eq!(
+            globs[2], "/w/other/.git/HEAD",
+            "a trailing slash is not doubled"
+        );
         for glob in &globs[1..] {
             assert!(
                 !glob.contains('*'),
                 "the HEAD watch must be a plain absolute path: {glob}"
             );
-            assert!(is_git_head(Path::new(glob)), "{glob} must route to a rescan");
+            assert!(
+                is_git_head(Path::new(glob)),
+                "{glob} must route to a rescan"
+            );
         }
 
         // No workspace folder, no HEAD watcher.
@@ -1406,7 +1416,10 @@ mod tests {
         };
         write("engine.rs2", "[command,mes](string $text)\n");
         write("script.pack", "0=mes\n");
-        write("scripts/a.rs2", "[proc,a_proc](int $count)(int)\nreturn($count);\n");
+        write(
+            "scripts/a.rs2",
+            "[proc,a_proc](int $count)(int)\nreturn($count);\n",
+        );
         let b_text = "[proc,b_proc](int $n)(int)\nreturn(~a_proc($n));\n";
         let b = write("scripts/b.rs2", b_text);
         let b_uri = Url::from_file_path(&b).expect("absolute");
@@ -1563,14 +1576,20 @@ mod tests {
             }]),
             ..InitializeParams::default()
         };
-        assert_eq!(workspace_roots(&params), vec![folder.to_file_path().unwrap()]);
+        assert_eq!(
+            workspace_roots(&params),
+            vec![folder.to_file_path().unwrap()]
+        );
 
         #[allow(deprecated)]
         let params = InitializeParams {
             root_uri: Some(folder.clone()),
             ..InitializeParams::default()
         };
-        assert_eq!(workspace_roots(&params), vec![folder.to_file_path().unwrap()]);
+        assert_eq!(
+            workspace_roots(&params),
+            vec![folder.to_file_path().unwrap()]
+        );
 
         assert!(workspace_roots(&InitializeParams::default()).is_empty());
     }

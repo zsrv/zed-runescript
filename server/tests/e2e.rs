@@ -95,7 +95,9 @@ fn startup_registers_watchers_and_scans_the_workspace() {
         .unwrap_or_default();
     let watched = registrations
         .iter()
-        .find(|r| r.get("method").and_then(|m| m.as_str()) == Some("workspace/didChangeWatchedFiles"))
+        .find(|r| {
+            r.get("method").and_then(|m| m.as_str()) == Some("workspace/didChangeWatchedFiles")
+        })
         .unwrap_or_else(|| panic!("no watched-files registration in {registrations:?}"));
     let globs = watched
         .pointer("/registerOptions/watchers")
@@ -107,7 +109,9 @@ fn startup_registers_watchers_and_scans_the_workspace() {
         .filter_map(|w| w.get("globPattern").and_then(|g| g.as_str()))
         .collect();
     assert!(
-        patterns.iter().any(|p| p.contains("rs2") && p.contains("pack")),
+        patterns
+            .iter()
+            .any(|p| p.contains("rs2") && p.contains("pack")),
         "{patterns:?}"
     );
     // The `.git/HEAD` watch is an absolute path rooted at the workspace
@@ -122,11 +126,9 @@ fn startup_registers_watchers_and_scans_the_workspace() {
     // No `workspace/configuration` request: settings come from
     // `initializationOptions`.
     assert!(
-        !client
-            .buffered()
-            .iter()
-            .any(|msg| msg.get("method").and_then(|m| m.as_str())
-                == Some("workspace/configuration")),
+        !client.buffered().iter().any(
+            |msg| msg.get("method").and_then(|m| m.as_str()) == Some("workspace/configuration")
+        ),
         "the server must not pull configuration"
     );
 
@@ -135,7 +137,11 @@ fn startup_registers_watchers_and_scans_the_workspace() {
     let path = fixture.path("scripts/b.rs2");
     let text = std::fs::read_to_string(&path).expect("read fixture");
     let uri = client.open(&path, &text, "runescript");
-    client.change(&uri, 2, "[proc,b_proc](int $n)(int)\nreturn(~a_proc($n));\n~a_proc(1);\n");
+    client.change(
+        &uri,
+        2,
+        "[proc,b_proc](int $n)(int)\nreturn(~a_proc($n));\n~a_proc(1);\n",
+    );
     assert!(
         client
             .wait_for_notification("window/showMessage", Duration::from_millis(400))
@@ -154,7 +160,10 @@ fn watched_file_change_is_rebuilt() {
     let fixture = Fixture::new()
         .file("engine.rs2", "[command,inv_add](int $count)(int)\n")
         .file("script.pack", "0=inv_add\n")
-        .file("scripts/a.rs2", "[proc,a_proc](int $count)(int)\nreturn($count);\n")
+        .file(
+            "scripts/a.rs2",
+            "[proc,a_proc](int $count)(int)\nreturn($count);\n",
+        )
         .build();
     let mut client = Client::spawn();
     client.initialize(fixture.root());
@@ -406,7 +415,10 @@ fn hover_definition_and_references_over_the_wire() {
 #[test]
 fn did_open_no_crash() {
     let fixture = Fixture::new()
-        .file("engine.rs2", "[command,inv_add](inv $inv, obj $obj, int $count)(int)\n")
+        .file(
+            "engine.rs2",
+            "[command,inv_add](inv $inv, obj $obj, int $count)(int)\n",
+        )
         .file("script.pack", "0=inv_add\n")
         .build();
     let mut client = Client::spawn();
@@ -536,7 +548,10 @@ fn task9_fixture() -> Fixture {
             "[command,inv_add](inv $inv, obj $obj, int $count)(int)\n[command,noop_cmd]()\n",
         )
         .file("script.pack", "0=inv_add\n1=noop_cmd\n")
-        .file("scripts/a.rs2", "[proc,do_thing](int $count)(int)\nreturn($count);\n")
+        .file(
+            "scripts/a.rs2",
+            "[proc,do_thing](int $count)(int)\nreturn($count);\n",
+        )
         .file("scripts/typing.rs2", TYPING_RS2)
         .file("scripts/call.rs2", CALL_RS2)
         .file("data/bones.obj", "[bones]\nname=Bones\n")
@@ -639,7 +654,11 @@ fn completion_over_the_wire() {
     await_scan(&mut client);
 
     // `~` in a script offers every proc.
-    let typing = client.open(&fixture.path("scripts/typing.rs2"), TYPING_RS2, "runescript");
+    let typing = client.open(
+        &fixture.path("scripts/typing.rs2"),
+        TYPING_RS2,
+        "runescript",
+    );
     let labels = completion_labels(
         &mut client,
         &typing,
@@ -668,7 +687,12 @@ fn completion_over_the_wire() {
 
     // A partially typed config key offers every observed key.
     let npc = client.open(&fixture.path("data/goblin.npc"), TYPING_NPC, "npcconfig");
-    let labels = completion_labels(&mut client, &npc, position_after(TYPING_NPC, 3, "att"), None);
+    let labels = completion_labels(
+        &mut client,
+        &npc,
+        position_after(TYPING_NPC, 3, "att"),
+        None,
+    );
     assert!(
         labels.contains(&"attackanim".to_string()),
         "the CONFIG_KEY default offers the observed keys: {labels:?}"
@@ -702,7 +726,11 @@ fn signature_help_over_the_wire() {
 
     let call = client.open(&fixture.path("scripts/call.rs2"), CALL_RS2, "runescript");
 
-    let help = signature_at(&mut client, &call, position_after(CALL_RS2, 1, "~do_thing("));
+    let help = signature_at(
+        &mut client,
+        &call,
+        position_after(CALL_RS2, 1, "~do_thing("),
+    );
     assert_eq!(
         help.pointer("/signatures/0/label").and_then(|l| l.as_str()),
         Some("do_thing(int $count): int"),
@@ -715,7 +743,11 @@ fn signature_help_over_the_wire() {
         "{help}"
     );
 
-    let help = signature_at(&mut client, &call, position_after(CALL_RS2, 1, "~do_thing(1,"));
+    let help = signature_at(
+        &mut client,
+        &call,
+        position_after(CALL_RS2, 1, "~do_thing(1,"),
+    );
     assert_eq!(
         help.pointer("/signatures/0/activeParameter")
             .and_then(|p| p.as_u64()),
@@ -844,12 +876,16 @@ fn rename_over_the_wire() {
         .unwrap_or_else(|| panic!("rename must answer with documentChanges: {edit}"));
     assert_eq!(changes.len(), 2, "{edit}");
     assert_eq!(
-        changes[0].pointer("/textDocument/uri").and_then(|u| u.as_str()),
+        changes[0]
+            .pointer("/textDocument/uri")
+            .and_then(|u| u.as_str()),
         Some(fixture.uri("scripts/a.rs2").as_str()),
         "{edit}"
     );
     assert_eq!(
-        changes[0].pointer("/edits/0/newText").and_then(|t| t.as_str()),
+        changes[0]
+            .pointer("/edits/0/newText")
+            .and_then(|t| t.as_str()),
         Some("c_proc"),
         "{edit}"
     );
@@ -903,12 +939,16 @@ fn rename_over_the_wire() {
         .unwrap_or_else(|| panic!("willRenameFiles must answer with documentChanges: {edit}"));
     assert_eq!(changes.len(), 1, "{edit}");
     assert_eq!(
-        changes[0].pointer("/textDocument/uri").and_then(|u| u.as_str()),
+        changes[0]
+            .pointer("/textDocument/uri")
+            .and_then(|u| u.as_str()),
         Some(b.as_str()),
         "{edit}"
     );
     assert_eq!(
-        changes[0].pointer("/edits/0/newText").and_then(|t| t.as_str()),
+        changes[0]
+            .pointer("/edits/0/newText")
+            .and_then(|t| t.as_str()),
         Some("chime"),
         "{edit}"
     );
@@ -1000,7 +1040,9 @@ fn map_code_lens_command_and_hover_over_the_wire() {
         "{lenses:?}"
     );
     assert_eq!(
-        lenses[0].pointer("/command/command").and_then(|c| c.as_str()),
+        lenses[0]
+            .pointer("/command/command")
+            .and_then(|c| c.as_str()),
         Some("runescript.jumpToMapSection"),
         "{lenses:?}"
     );
@@ -1037,7 +1079,9 @@ fn map_code_lens_command_and_hover_over_the_wire() {
         "{shown}"
     );
     assert_eq!(
-        shown.pointer("/params/selection/start/line").and_then(|l| l.as_u64()),
+        shown
+            .pointer("/params/selection/start/line")
+            .and_then(|l| l.as_u64()),
         Some(2),
         "{shown}"
     );
@@ -1054,7 +1098,10 @@ fn map_code_lens_command_and_hover_over_the_wire() {
         .pointer("/contents/value")
         .and_then(|v| v.as_str())
         .unwrap_or_else(|| panic!("hover over a map id: {hover}"));
-    assert!(value.starts_with("<b>LOC</b>&ensp;willow_tree [4]"), "{value}");
+    assert!(
+        value.starts_with("<b>LOC</b>&ensp;willow_tree [4]"),
+        "{value}"
+    );
 
     let definition = client.request("textDocument/definition", text_position(&uri, position));
     assert_eq!(

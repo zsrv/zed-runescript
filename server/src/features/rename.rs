@@ -47,8 +47,8 @@ use std::path::{Path, PathBuf};
 
 use tower_lsp::lsp_types::{
     DocumentChangeOperation, DocumentChanges, OneOf, OptionalVersionedTextDocumentIdentifier,
-    Position, PrepareRenameResponse, Range, RenameFile, ResourceOp, TextDocumentEdit, TextEdit, Url,
-    WorkspaceEdit,
+    Position, PrepareRenameResponse, Range, RenameFile, ResourceOp, TextDocumentEdit, TextEdit,
+    Url, WorkspaceEdit,
 };
 
 use crate::cache::{Identifier, IdentifierKey, Item, LineEdit, RefRange};
@@ -391,7 +391,9 @@ pub fn plan(
 
     let mut edits: BTreeMap<PathBuf, Vec<PendingEdit>> = BTreeMap::new();
     if let Some(identifier) = located.item.identifier {
-        add_reference_edits(world, &mut edits, identifier, match_id, &old_name, &adjusted);
+        add_reference_edits(
+            world, &mut edits, identifier, match_id, &old_name, &adjusted,
+        );
     }
 
     let mut plan = RenamePlan {
@@ -581,10 +583,7 @@ fn plan_interface(
 /// Turn the collected edits into per-file work, copying out the lines of every
 /// file that is open — the one thing that cannot be done once the guard has
 /// been dropped, because a buffer's text is newer than the file's.
-fn pending_files(
-    world: &World,
-    edits: BTreeMap<PathBuf, Vec<PendingEdit>>,
-) -> Vec<PendingFile> {
+fn pending_files(world: &World, edits: BTreeMap<PathBuf, Vec<PendingEdit>>) -> Vec<PendingFile> {
     edits
         .into_iter()
         .filter_map(|(path, mut edits)| {
@@ -806,12 +805,14 @@ impl RenamePlan {
                 else {
                     continue;
                 };
-                operations.push(DocumentChangeOperation::Op(ResourceOp::Rename(RenameFile {
-                    old_uri,
-                    new_uri,
-                    options: None,
-                    annotation_id: None,
-                })));
+                operations.push(DocumentChangeOperation::Op(ResourceOp::Rename(
+                    RenameFile {
+                        old_uri,
+                        new_uri,
+                        options: None,
+                        annotation_id: None,
+                    },
+                )));
             }
         }
 
@@ -880,11 +881,7 @@ fn resolve_edit(edit: &PendingEdit, line: &str) -> Option<(u32, u32, String)> {
             // reference asked.
             let prefix = format!("{old}:");
             let index = line.find(&prefix)? as u32;
-            Some((
-                index,
-                index + prefix.len() as u32,
-                format!("{new}:"),
-            ))
+            Some((index, index + prefix.len() as u32, format!("{new}:")))
         }
     }
 }

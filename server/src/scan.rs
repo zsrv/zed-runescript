@@ -447,7 +447,10 @@ pub fn full_scan_roots(roots: &[PathBuf], world: &mut World) -> ScanStats {
         world.project_files.add_tree(root, &mut world.exceptions);
     }
 
-    let mut files: Vec<PathBuf> = roots.iter().flat_map(|root| workspace_files(root)).collect();
+    let mut files: Vec<PathBuf> = roots
+        .iter()
+        .flat_map(|root| workspace_files(root))
+        .collect();
     files.sort();
     files.dedup();
 

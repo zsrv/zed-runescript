@@ -165,7 +165,10 @@ fn format_range_hint(tiles: f64, key: &str, maxrange: f64) -> String {
             js_number(in_range)
         );
     }
-    format!("{} {tile_label} ({zones_text} {zone_label})", js_number(tiles))
+    format!(
+        "{} {tile_label} ({zones_text} {zone_label})",
+        js_number(tiles)
+    )
 }
 
 // --------------------------------------------------------------------------

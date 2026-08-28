@@ -57,7 +57,12 @@ impl World {
         self.matched_with(path, source, true)
     }
 
-    fn matched_with(&mut self, path: &str, source: &str, declarations_only: bool) -> Vec<MatchResult> {
+    fn matched_with(
+        &mut self,
+        path: &str,
+        source: &str,
+        declarations_only: bool,
+    ) -> Vec<MatchResult> {
         let path = PathBuf::from(path);
         let kind = FileKind::from_path(&path).expect("test paths name a known file kind");
         let lines: Vec<String> = source.split('\n').map(str::to_string).collect();
@@ -160,10 +165,16 @@ fn command_declaration_reference_and_the_no_parenthesis_bail() {
 
     let command = world.identifier("mes", MatchTypeId::Command);
     assert_eq!(command.info.as_deref(), Some("Shows a message"));
-    assert_eq!(command.signature.as_ref().unwrap().params_text, "string $text");
+    assert_eq!(
+        command.signature.as_ref().unwrap().params_text,
+        "string $text"
+    );
 
     let results = world.matched("/w/scripts/use.rs2", "mes(\"hi\");");
-    assert_eq!(rows(&results), vec![row(MatchTypeId::Command, false, "mes")]);
+    assert_eq!(
+        rows(&results),
+        vec![row(MatchTypeId::Command, false, "mes")]
+    );
 
     // commandMatcher.ts:16-18 — a command with parameters and no `(` after it
     // is not a command reference at all.
@@ -209,11 +220,15 @@ fn local_variables_are_scoped_to_their_block() {
         "/w/scripts/demo.rs2",
         "[proc,demo]\ndef_int $count = 1;\n$count = 2;",
     );
-    let names = world
-        .caches
-        .active
-        .local_var_names(Path::new("/w/scripts/demo.rs2"), 2, &world.caches.identifiers);
-    assert_eq!(names, vec![("count".to_string(), "local variable (int)".to_string())]);
+    let names = world.caches.active.local_var_names(
+        Path::new("/w/scripts/demo.rs2"),
+        2,
+        &world.caches.identifiers,
+    );
+    assert_eq!(
+        names,
+        vec![("count".to_string(), "local variable (int)".to_string())]
+    );
 }
 
 // --------------------------------------------------------------------------
@@ -300,9 +315,15 @@ fn dbtable_columns_are_declared_and_prefixed_with_their_table() {
     let column = world.identifier("loot_table:reward", MatchTypeId::Dbcolumn);
     assert_eq!(column.name, "reward");
     assert_eq!(column.full_name(), "loot_table:reward");
-    assert_eq!(column.info.as_deref(), Some("A column of the <b>loot_table</b> table"));
+    assert_eq!(
+        column.info.as_deref(),
+        Some("A column of the <b>loot_table</b> table")
+    );
     assert_eq!(column.block.as_deref(), Some("Field types: obj"));
-    assert_eq!(column.signature.as_ref().unwrap().params[0].type_name, "obj");
+    assert_eq!(
+        column.signature.as_ref().unwrap().params[0].type_name,
+        "obj"
+    );
 }
 
 #[test]
@@ -372,7 +393,10 @@ fn interface_components_are_prefixed_with_the_file_name() {
     );
 
     let declared = &world.matched("/w/interface/bank.if", "[main_layer]")[0];
-    assert_eq!(declared.context.original_word.as_deref(), Some("main_layer"));
+    assert_eq!(
+        declared.context.original_word.as_deref(),
+        Some("main_layer")
+    );
 }
 
 #[test]
@@ -424,7 +448,10 @@ fn constants_take_their_type_from_the_next_match_on_the_line() {
 #[test]
 fn pack_files_bind_numeric_ids_to_names() {
     let mut world = World::new();
-    let results = world.matched("/w/pack/obj.pack", "0=bronze_axe\n1=cert_bronze_axe\n2=null");
+    let results = world.matched(
+        "/w/pack/obj.pack",
+        "0=bronze_axe\n1=cert_bronze_axe\n2=null",
+    );
 
     assert_eq!(
         rows(&results),
@@ -453,7 +480,10 @@ fn pack_files_bind_numeric_ids_to_names() {
     let cert = &results[3];
     assert!(cert.context.cert);
     assert_eq!(cert.context.original_prefix.as_deref(), Some("cert_"));
-    assert_eq!(cert.context.original_word.as_deref(), Some("cert_bronze_axe"));
+    assert_eq!(
+        cert.context.original_word.as_deref(),
+        Some("cert_bronze_axe")
+    );
     // `word.start` moves past the stripped prefix (matchingEngine.ts:191).
     assert_eq!(cert.context.word.start, 2 + 5);
 }
@@ -489,7 +519,10 @@ fn category_triggers_strip_their_leading_underscore() {
 fn model_references_lose_a_shape_suffix_only_when_the_file_exists() {
     let mut world = World::new();
     let results = world.matched("/w/npc/goblin.npc", "[goblin]\nmodel1=goblin_1");
-    assert_eq!(rows(&results)[2], row(MatchTypeId::Model, false, "goblin_1"));
+    assert_eq!(
+        rows(&results)[2],
+        row(MatchTypeId::Model, false, "goblin_1")
+    );
 
     let mut world = World::new();
     world.project.add_path(Path::new("/w/models/goblin_1.ob2"));
@@ -502,10 +535,16 @@ fn model_references_lose_a_shape_suffix_only_when_the_file_exists() {
 fn map_file_names_are_matched_in_both_engines() {
     let mut world = World::new();
     let results = world.matched("/w/scripts/demo.rs2", "[proc,demo]\n~thing(m50_50);");
-    assert_eq!(rows(&results)[3], row(MatchTypeId::Mapfile, false, "m50_50"));
+    assert_eq!(
+        rows(&results)[3],
+        row(MatchTypeId::Mapfile, false, "m50_50")
+    );
 
     let results = world.matched("/w/pack/maps.pack", "0=l40_60");
-    assert_eq!(rows(&results)[1], row(MatchTypeId::Mapfile, false, "l40_60"));
+    assert_eq!(
+        rows(&results)[1],
+        row(MatchTypeId::Mapfile, false, "l40_60")
+    );
     // MAPFILE never takes a pack id (packMatcher.ts:38-40).
     assert_eq!(results[1].context.pack_id, None);
 }
@@ -584,7 +623,10 @@ fn operator_inference_skips_when_both_sides_already_matched() {
     // `^some_const` is already a CONSTANT match, so operatorMatching.ts:23
     // bails out and nothing is added.
     assert_eq!(rows(&results).len(), 5);
-    assert_eq!(rows(&results)[4], row(MatchTypeId::Constant, false, "some_const"));
+    assert_eq!(
+        rows(&results)[4],
+        row(MatchTypeId::Constant, false, "some_const")
+    );
 }
 
 #[test]
@@ -704,7 +746,10 @@ fn coordinates_are_converted_to_absolute_positions() {
 #[test]
 fn config_keys_without_documented_info_hide_their_hover() {
     let mut world = World::new();
-    let results = world.matched("/w/npc/goblin.npc", "[goblin]\nname=Goblin\ncategory=greenies");
+    let results = world.matched(
+        "/w/npc/goblin.npc",
+        "[goblin]\nname=Goblin\ncategory=greenies",
+    );
     // CONFIG_KEY is never cached either.
     let undocumented = build_from_declaration(&results[1].word, &results[1].context, None);
     assert!(undocumented.hide_display);

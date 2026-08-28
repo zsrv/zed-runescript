@@ -199,7 +199,10 @@ fn caret_offers_constants_and_percent_offers_global_vars() {
         "`^` must offer the CONSTANT trie: {:?}",
         labels(&items)
     );
-    assert_eq!(item(&items, "max_hp").kind, Some(CompletionItemKind::CONSTANT));
+    assert_eq!(
+        item(&items, "max_hp").kind,
+        Some(CompletionItemKind::CONSTANT)
+    );
     assert_eq!(description(item(&items, "max_hp")), "constant");
 
     let text = "[proc,typing]()\n%\n";
@@ -274,7 +277,12 @@ fn a_space_completes_only_after_a_comma() {
 
     // After `, ` the parameter's own type is completed — the trigger index
     // walks back over the spaces to the comma.
-    let items = completion(&world, &uri, after(text, 1, "inv_bank, "), Trigger::Character(' '));
+    let items = completion(
+        &world,
+        &uri,
+        after(text, 1, "inv_bank, "),
+        Trigger::Character(' '),
+    );
     assert!(
         labels(&items).contains(&"bones".to_string()),
         "`inv_add`'s second parameter is an obj: {:?}",
@@ -282,7 +290,12 @@ fn a_space_completes_only_after_a_comma() {
     );
 
     // A space anywhere else completes nothing (`runescriptCompletionProvider.ts:18-25`).
-    let items = completion(&world, &uri, after(text, 2, "~do_thing( "), Trigger::Character(' '));
+    let items = completion(
+        &world,
+        &uri,
+        after(text, 2, "~do_thing( "),
+        Trigger::Character(' '),
+    );
     assert!(
         items.is_empty(),
         "a space that does not follow a comma must complete nothing: {:?}",
@@ -467,7 +480,10 @@ fn a_config_line_start_offers_the_observed_config_keys() {
         labels.contains(&"attackanim".to_string()) && labels.contains(&"name".to_string()),
         "the CONFIG_KEY default offers every key the scan observed: {labels:?}"
     );
-    assert_eq!(item(&items, "attackanim").kind, Some(CompletionItemKind::TEXT));
+    assert_eq!(
+        item(&items, "attackanim").kind,
+        Some(CompletionItemKind::TEXT)
+    );
     assert_eq!(description(item(&items, "attackanim")), "config_key");
 }
 

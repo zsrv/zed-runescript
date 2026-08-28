@@ -79,14 +79,7 @@ fn parses_every_section_kind_with_coordinates_ids_and_extras() {
 
     let entries: Vec<(u32, MapEntryKind, i64, Vec<i64>)> = model
         .entries()
-        .map(|entry| {
-            (
-                entry.line,
-                entry.kind,
-                entry.id,
-                entry.extras.clone(),
-            )
-        })
+        .map(|entry| (entry.line, entry.kind, entry.id, entry.extras.clone()))
         .collect();
     assert_eq!(
         entries,
@@ -111,7 +104,10 @@ fn parses_every_section_kind_with_coordinates_ids_and_extras() {
     assert_eq!(tiles[0].flags.flags, Some(1));
     assert_eq!(tiles[0].flags.underlay, Some(2));
     let overlay = tiles[0].flags.overlay.expect("o3;1;2 is an overlay");
-    assert_eq!((overlay.id, overlay.shape, overlay.angle), (3, Some(1), Some(2)));
+    assert_eq!(
+        (overlay.id, overlay.shape, overlay.angle),
+        (3, Some(1), Some(2))
+    );
     assert_eq!(tiles[1].flags.height, None);
     assert_eq!(tiles[1].flags.flags, Some(24));
 
@@ -164,7 +160,10 @@ fn the_first_overlay_token_wins_and_unparsable_flags_are_dropped() {
     let model = MapModel::parse("==== MAP ====\n0 0 0 : o5;2 o9 hx u\n");
     let tile = model.tiles().next().expect("one tile");
     let overlay = tile.flags.overlay.expect("the first o token");
-    assert_eq!((overlay.id, overlay.shape, overlay.angle), (5, Some(2), None));
+    assert_eq!(
+        (overlay.id, overlay.shape, overlay.angle),
+        (5, Some(2), None)
+    );
     assert_eq!(tile.flags.height, None, "`hx` is not a number");
     assert_eq!(tile.flags.underlay, None, "a bare `u` carries no value");
 }
@@ -189,9 +188,15 @@ fn entry_at_answers_only_inside_the_id_range() {
     );
 
     assert!(model.entry_at(5, 9).is_none(), "before the id");
-    assert!(model.entry_at(5, 11).is_none(), "the range end is exclusive");
+    assert!(
+        model.entry_at(5, 11).is_none(),
+        "the range end is exclusive"
+    );
     assert!(model.entry_at(1, 4).is_none(), "a MAP tile is not an entry");
-    assert!(model.entry_at(3, 0).is_none(), "a section header is not an entry");
+    assert!(
+        model.entry_at(3, 0).is_none(),
+        "a section header is not an entry"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -210,7 +215,10 @@ fn annotations_match_the_reference_decoration_strings() {
                  underlay: grass"
                     .to_string()
             ),
-            (2, "MAP: height: perlin, flags: (vis below, force high detail)".to_string()),
+            (
+                2,
+                "MAP: height: perlin, flags: (vis below, force high detail)".to_string()
+            ),
             (
                 4,
                 "LOC: Unknown (coord: 0_50_50_10_20, shape: centrepiece straight, rotation: 2)"
@@ -222,7 +230,10 @@ fn annotations_match_the_reference_decoration_strings() {
                     .to_string()
             ),
             (7, "NPC: goblin (coord: 0_50_50_12_22)".to_string()),
-            (9, "OBJ: bones (coord: 0_50_50_13_23, quantity: 500)".to_string()),
+            (
+                9,
+                "OBJ: bones (coord: 0_50_50_13_23, quantity: 500)".to_string()
+            ),
         ]
     );
 }
@@ -231,7 +242,10 @@ fn annotations_match_the_reference_decoration_strings() {
 fn coordinates_lose_the_chunk_when_the_file_is_not_an_m_x_z_jm2() {
     let model = MapModel::parse(M50_50);
     let annotations = model.annotations(&id_cache());
-    assert_eq!(annotations[2].1, "LOC: Unknown (coord: 0_10_20, shape: centrepiece straight, rotation: 2)");
+    assert_eq!(
+        annotations[2].1,
+        "LOC: Unknown (coord: 0_10_20, shape: centrepiece straight, rotation: 2)"
+    );
 }
 
 #[test]
@@ -293,7 +307,10 @@ fn an_unresolved_entry_id_is_a_warning_on_the_id() {
     let diagnostics = model.diagnostics(&id_cache());
     assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
     assert_eq!(diagnostics[0].message, "LOC id 123 not found");
-    assert_eq!(diagnostics[0].source, crate::features::diagnostics::MAP_SOURCE);
+    assert_eq!(
+        diagnostics[0].source,
+        crate::features::diagnostics::MAP_SOURCE
+    );
     // The id range, with the inclusive end the store speaks.
     assert_eq!(diagnostics[0].range, (4, 10, 12));
 }
@@ -418,7 +435,10 @@ fn the_changed_line_span_is_recovered_from_the_two_texts() {
     assert_eq!(changed_line_range("a\nb\nc\n", "a\nc\n"), Some((1, 1)));
     // Two far-apart edits in one change are one span, as the reference's
     // min/max over the content changes would be.
-    assert_eq!(changed_line_range("a\nb\nc\nd\n", "A\nb\nc\nD\n"), Some((0, 3)));
+    assert_eq!(
+        changed_line_range("a\nb\nc\nd\n", "A\nb\nc\nD\n"),
+        Some((0, 3))
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -592,7 +612,10 @@ fn without_a_jm2_pack_a_map_id_still_hovers_and_resolves() {
         HoverContents::Markup(markup) => markup.value.clone(),
         other => panic!("hover must be markdown: {other:?}"),
     };
-    assert!(markdown.starts_with("<b>NPC</b>&ensp;goblin [7]"), "{markdown}");
+    assert!(
+        markdown.starts_with("<b>NPC</b>&ensp;goblin [7]"),
+        "{markdown}"
+    );
 
     let location = definition(&world, &uri, position)
         .and_then(PendingLocations::resolve_one)
@@ -677,7 +700,9 @@ fn a_maps_diagnostics_are_published_under_the_map_source() {
     let store = crate::features::diagnostics::Diagnostics::install(&mut world);
     scan::full_scan(fixture.dir.path(), &mut world);
     let path = fixture.path("maps/m50_50.jm2");
-    world.docs.open(fixture.url("maps/m50_50.jm2"), M50_50.to_string(), 1);
+    world
+        .docs
+        .open(fixture.url("maps/m50_50.jm2"), M50_50.to_string(), 1);
     scan::open_document(&path, &mut world);
 
     let published = store.published_for(&path);

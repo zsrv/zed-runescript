@@ -19,9 +19,7 @@
 //! providers V§12 lists, and the color providers are not among them. A recolour
 //! is legible from the file alone.
 
-use tower_lsp::lsp_types::{
-    Color, ColorInformation, ColorPresentation, Position, Range, TextEdit,
-};
+use tower_lsp::lsp_types::{Color, ColorInformation, ColorPresentation, Position, Range, TextEdit};
 
 use std::sync::OnceLock;
 

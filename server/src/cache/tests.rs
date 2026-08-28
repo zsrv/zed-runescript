@@ -609,8 +609,14 @@ fn code_block_cache_maps_a_line_to_its_script() {
     let fixture = script_fixture();
     let caches = populated_script_cache();
     let path = fixture.path.as_path();
-    assert_eq!(caches.active.get_block_scope(path, 0).unwrap().word, "first");
-    assert_eq!(caches.active.get_block_scope(path, 2).unwrap().word, "first");
+    assert_eq!(
+        caches.active.get_block_scope(path, 0).unwrap().word,
+        "first"
+    );
+    assert_eq!(
+        caches.active.get_block_scope(path, 2).unwrap().word,
+        "first"
+    );
     assert_eq!(
         caches.active.get_block_scope(path, 5).unwrap().word,
         "second"
@@ -645,11 +651,21 @@ fn local_variables_are_scoped_to_their_code_block() {
 
     let first = caches
         .active
-        .item_at(&fixture.path, 2, fixture.word_start(2, 0), &caches.identifiers)
+        .item_at(
+            &fixture.path,
+            2,
+            fixture.word_start(2, 0),
+            &caches.identifiers,
+        )
         .unwrap();
     let second = caches
         .active
-        .item_at(&fixture.path, 5, fixture.word_start(5, 0), &caches.identifiers)
+        .item_at(
+            &fixture.path,
+            5,
+            fixture.word_start(5, 0),
+            &caches.identifiers,
+        )
         .unwrap();
 
     assert_eq!(first.result.word, "count");
@@ -686,7 +702,9 @@ fn local_variable_names_are_filtered_by_declaration_line() {
 
     // `$total` is declared on line 1, so it is not in scope on line 0.
     assert_eq!(
-        caches.active.local_var_names(&fixture.path, 0, &caches.identifiers),
+        caches
+            .active
+            .local_var_names(&fixture.path, 0, &caches.identifiers),
         vec![("count".to_string(), "parameter (int)".to_string())]
     );
     let mut names = caches
@@ -702,7 +720,9 @@ fn local_variable_names_are_filtered_by_declaration_line() {
     );
     // The second block only sees its own.
     assert_eq!(
-        caches.active.local_var_names(&fixture.path, 5, &caches.identifiers),
+        caches
+            .active
+            .local_var_names(&fixture.path, 5, &caches.identifiers),
         vec![("count".to_string(), "parameter (int)".to_string())]
     );
 }

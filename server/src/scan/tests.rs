@@ -313,7 +313,10 @@ fn full_scan_populates_project_files_before_matching() {
 
     let world = fixture.scanned();
     assert!(
-        world.caches.identifiers.contains("bank_booth", MatchTypeId::Model),
+        world
+            .caches
+            .identifiers
+            .contains("bank_booth", MatchTypeId::Model),
         "MODEL reference must be normalized: {:?}",
         world.caches.identifiers.keys()
     );
@@ -337,17 +340,23 @@ fn a_second_workspace_folder_does_not_erase_the_first() {
     second.write("scripts/z.rs2", "[proc,z_proc](int $n)(int)\nreturn($n);\n");
 
     let mut world = World::new();
-    world.roots = vec![
-        first.root().to_path_buf(),
-        second.root().to_path_buf(),
-    ];
+    world.roots = vec![first.root().to_path_buf(), second.root().to_path_buf()];
     let stats = full_scan_roots(&world.roots.clone(), &mut world);
 
     assert_eq!(stats.files, 9, "both folders are scanned in one pass");
-    assert!(world.caches.identifiers.contains("goblin", MatchTypeId::Npc));
+    assert!(world
+        .caches
+        .identifiers
+        .contains("goblin", MatchTypeId::Npc));
     assert!(world.caches.identifiers.contains("rat", MatchTypeId::Npc));
-    assert!(world.caches.identifiers.contains("a_proc", MatchTypeId::Proc));
-    assert!(world.caches.identifiers.contains("z_proc", MatchTypeId::Proc));
+    assert!(world
+        .caches
+        .identifiers
+        .contains("a_proc", MatchTypeId::Proc));
+    assert!(world
+        .caches
+        .identifiers
+        .contains("z_proc", MatchTypeId::Proc));
     // The project-file set spans both folders too. (`.npc` is deliberately
     // absent from it: `projectFilesCache.ts:14` tracks `pack`/`rs2`/`ob2` plus
     // the file-named types only.)
@@ -499,7 +508,10 @@ fn the_second_opened_document_becomes_the_active_one() {
     assert_eq!(world.caches.active.file(), None);
     // Closing does not lose what the file declared — it is re-indexed from
     // disk.
-    assert!(world.caches.identifiers.contains("b_proc", MatchTypeId::Proc));
+    assert!(world
+        .caches
+        .identifiers
+        .contains("b_proc", MatchTypeId::Proc));
 }
 
 #[test]
@@ -522,9 +534,7 @@ fn rebuild_prefers_the_open_buffer_over_the_file_on_disk() {
     let b = fixture.path("scripts/b.rs2");
     let uri = Url::from_file_path(&b).expect("absolute path");
 
-    world
-        .docs
-        .open(uri.clone(), B_RS2_EDITED.to_string(), 1);
+    world.docs.open(uri.clone(), B_RS2_EDITED.to_string(), 1);
     rebuild_file(&b, &mut world).expect("rebuilt from the buffer");
 
     assert_eq!(
@@ -593,10 +603,11 @@ struct Recorder {
 
 impl RebuildObserver for Recorder {
     fn on_file_matched(&self, path: &Path, matches: &[MatchResult], _cx: &RebuildContext<'_>) {
-        self.events
-            .lock()
-            .unwrap()
-            .push(format!("matched {} ({})", file_name(path), matches.len()));
+        self.events.lock().unwrap().push(format!(
+            "matched {} ({})",
+            file_name(path),
+            matches.len()
+        ));
     }
 
     fn on_declaration_added(&self, key: &IdentifierKey, _cx: &RebuildContext<'_>) {

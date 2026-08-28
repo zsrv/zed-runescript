@@ -210,7 +210,10 @@ fn a_hint_sits_at_the_end_of_its_line_and_is_padded_from_it() {
     );
     assert_eq!(respawn.padding_left, Some(true), "the `margin` of `:19`");
     assert_eq!(respawn.padding_right, None);
-    assert!(respawn.kind.is_none(), "a plain annotation, not a type hint");
+    assert!(
+        respawn.kind.is_none(),
+        "a plain annotation, not a type hint"
+    );
     assert!(respawn.text_edits.is_none());
 }
 
@@ -244,10 +247,7 @@ fn inv_stock_lines_carry_quantity_and_restock_rate() {
                 2,
                 "  quantity: 10, restockrate: 50 ticks (30 seconds)".to_string()
             ),
-            (
-                3,
-                "  quantity: 5, restockrate: default".to_string()
-            ),
+            (3, "  quantity: 5, restockrate: default".to_string()),
         ]
     );
 }
