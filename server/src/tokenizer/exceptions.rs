@@ -112,6 +112,23 @@ impl Trie {
         words
     }
 
+    /// `Trie.removeWord` — `src/cache/class/Trie.ts:69-88`. Returns whether a
+    /// word was actually removed.
+    ///
+    /// The reference unmarks the end-of-word flag and then prunes the now
+    /// childless nodes back up the path. Its walk-up skips any node whose
+    /// character equals the word's last character (`:76`), which can leave a
+    /// few empty nodes behind; that is invisible through every accessor, so
+    /// this prunes the whole path instead.
+    pub fn remove_word(&mut self, word: &str) -> bool {
+        if word.is_empty() || !self.has_word(word) {
+            return false;
+        }
+        remove_from(&mut self.root, word.as_bytes());
+        self.len -= 1;
+        true
+    }
+
     pub fn clear(&mut self) {
         self.root = TrieNode::default();
         self.len = 0;
@@ -131,6 +148,27 @@ impl Trie {
             node = node.children.get(byte)?;
         }
         Some(node)
+    }
+}
+
+/// Unmark `bytes` and drop every node on its path that is left with neither
+/// children nor an end-of-word flag. The caller has already checked the word
+/// is present.
+fn remove_from(node: &mut TrieNode, bytes: &[u8]) -> bool {
+    match bytes.split_first() {
+        None => {
+            node.end_of_word = false;
+            node.children.is_empty()
+        }
+        Some((&byte, rest)) => {
+            let Some(child) = node.children.get_mut(&byte) else {
+                return false;
+            };
+            if remove_from(child, rest) {
+                node.children.remove(&byte);
+            }
+            node.children.is_empty() && !node.end_of_word
+        }
     }
 }
 

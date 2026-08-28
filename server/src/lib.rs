@@ -5,9 +5,12 @@
 //! `dead_code`-suppressed internals.
 
 pub mod backend;
+pub mod cache;
 pub mod config;
 pub mod filetype;
+pub mod gating;
 pub mod grammars;
+pub mod matching;
 pub mod text;
 pub mod tokenizer;
 pub mod types;
