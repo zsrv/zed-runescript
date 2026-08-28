@@ -40,6 +40,41 @@ const SERVER_ID: &str = "runescript-language-server";
 /// The repository whose releases carry prebuilt server binaries.
 const RELEASE_REPO: &str = "zsrv/zed-runescript";
 
+/// The release asset for a platform, as `(asset name, executable suffix)`.
+///
+/// The name is `{SERVER_ID}-{target triple}{exe suffix}`, which is exactly what
+/// `.github/workflows/release.yml` uploads: each matrix runner is native for
+/// its target, so the triple names both the runner and the asset. The two must
+/// be changed together.
+///
+/// A platform the workflow has no runner for is an error here rather than a
+/// download attempt, because the asset does not exist and never did: asking
+/// for it would fail later with "no asset named …", which reads like a broken
+/// release rather than an unsupported platform. The error names the way out
+/// instead.
+fn asset_for(os: Os, arch: Architecture) -> Result<(String, &'static str)> {
+    let unsupported = |platform: &str| {
+        Err(format!(
+            "{SERVER_ID} has no prebuilt binary for {platform}; \
+             build it from source (`cargo build --release` in `server/`) and \
+             set lsp.{SERVER_ID}.binary.path to the result"
+        ))
+    };
+
+    // Windows on ARM is absent deliberately: the release matrix has no
+    // `windows-11-arm` job, so `aarch64-pc-windows-msvc` is never built.
+    let (triple, exe_suffix) = match (os, arch) {
+        (Os::Mac, Architecture::Aarch64) => ("aarch64-apple-darwin", ""),
+        (Os::Mac, Architecture::X8664) => ("x86_64-apple-darwin", ""),
+        (Os::Linux, Architecture::Aarch64) => ("aarch64-unknown-linux-gnu", ""),
+        (Os::Linux, Architecture::X8664) => ("x86_64-unknown-linux-gnu", ""),
+        (Os::Windows, Architecture::X8664) => ("x86_64-pc-windows-msvc", ".exe"),
+        (Os::Windows, Architecture::Aarch64) => return unsupported("Windows on ARM"),
+        (_, Architecture::X86) => return unsupported("32-bit x86"),
+    };
+    Ok((format!("{SERVER_ID}-{triple}{exe_suffix}"), exe_suffix))
+}
+
 struct RuneScriptExtension {
     /// Resolved once per extension instance; re-validated before reuse.
     cached_binary_path: Option<String>,
@@ -85,24 +120,7 @@ impl RuneScriptExtension {
         )?;
 
         let (os, arch) = zed::current_platform();
-        let arch = match arch {
-            Architecture::Aarch64 => "aarch64",
-            Architecture::X8664 => "x86_64",
-            Architecture::X86 => {
-                return Err(format!(
-                    "{SERVER_ID} is not built for 32-bit x86; \
-                     build it from source and set lsp.{SERVER_ID}.binary.path"
-                ));
-            }
-        };
-        // `{arch}-{os}` mirrors the Rust target triple the release workflow
-        // builds each asset on.
-        let (os_name, exe_suffix) = match os {
-            Os::Mac => ("apple-darwin", ""),
-            Os::Linux => ("unknown-linux-gnu", ""),
-            Os::Windows => ("pc-windows-msvc", ".exe"),
-        };
-        let asset_name = format!("{SERVER_ID}-{arch}-{os_name}{exe_suffix}");
+        let (asset_name, exe_suffix) = asset_for(os, arch)?;
 
         let asset = release
             .assets
@@ -214,3 +232,77 @@ impl zed::Extension for RuneScriptExtension {
 }
 
 zed::register_extension!(RuneScriptExtension);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every asset name must be one the release workflow actually uploads.
+    /// The list is the workflow's matrix, transcribed.
+    #[test]
+    fn every_built_platform_maps_to_its_release_asset() {
+        let cases = [
+            (
+                Os::Linux,
+                Architecture::X8664,
+                "runescript-language-server-x86_64-unknown-linux-gnu",
+            ),
+            (
+                Os::Linux,
+                Architecture::Aarch64,
+                "runescript-language-server-aarch64-unknown-linux-gnu",
+            ),
+            (
+                Os::Mac,
+                Architecture::X8664,
+                "runescript-language-server-x86_64-apple-darwin",
+            ),
+            (
+                Os::Mac,
+                Architecture::Aarch64,
+                "runescript-language-server-aarch64-apple-darwin",
+            ),
+            (
+                Os::Windows,
+                Architecture::X8664,
+                "runescript-language-server-x86_64-pc-windows-msvc.exe",
+            ),
+        ];
+        for (os, arch, expected) in cases {
+            let (name, suffix) = asset_for(os, arch).expect("a built platform resolves");
+            assert_eq!(name, expected, "{os:?}/{arch:?}");
+            let expected_suffix = if matches!(os, Os::Windows) {
+                ".exe"
+            } else {
+                ""
+            };
+            assert_eq!(suffix, expected_suffix, "{os:?}/{arch:?}");
+        }
+    }
+
+    /// Windows on ARM has no runner in the release matrix, so its asset is
+    /// never built. Resolution must say so, not go looking for it.
+    #[test]
+    fn windows_on_arm_is_an_error_pointing_at_binary_path() {
+        let err = asset_for(Os::Windows, Architecture::Aarch64)
+            .expect_err("aarch64-pc-windows-msvc is never built");
+        assert!(err.contains("Windows on ARM"), "{err}");
+        assert!(
+            err.contains("lsp.runescript-language-server.binary.path"),
+            "the error must name the override that gets the user running: {err}"
+        );
+    }
+
+    /// 32-bit x86 has no runner either, on any OS.
+    #[test]
+    fn thirty_two_bit_x86_is_an_error_on_every_os() {
+        for os in [Os::Linux, Os::Mac, Os::Windows] {
+            let err = asset_for(os, Architecture::X86).expect_err("x86 is never built");
+            assert!(err.contains("32-bit x86"), "{os:?}: {err}");
+            assert!(
+                err.contains("lsp.runescript-language-server.binary.path"),
+                "{os:?}: {err}"
+            );
+        }
+    }
+}

@@ -643,8 +643,23 @@ impl RebuildObserver for Diagnostics {
 }
 
 impl DiagnosticsStore for Diagnostics {
-    /// `range.contains(position)` for the range `[start, end + 1)` the
-    /// reference builds at `diagnostics.ts:85`.
+    /// Whether a published diagnostic covers `(line, col)` — the test hover
+    /// makes at `hoverProvider.ts:50-53`.
+    ///
+    /// **Deliberately one column narrower than the reference.** [`RefRange`]'s
+    /// `end` is inclusive, and `diagnostics.ts:85` turns it into
+    /// `new Range(line, start, line, end + 1)`; VS Code's `Range.contains` is
+    /// inclusive at *both* ends, so the reference's test is satisfied by
+    /// `start ..= end + 1` — the column just past the flagged word as well as
+    /// the word itself. That extra column is an artefact of composing an
+    /// exclusive end with an inclusive `contains`, not an intent: it is the
+    /// gap or delimiter after the token, and nothing there is part of what was
+    /// flagged. This covers `start ..= end`, the word and only the word.
+    ///
+    /// The one observable difference is hovering exactly one column past a
+    /// flagged word: the reference suppresses the hover in favour of the
+    /// diagnostic, and this answers the hover. Suppressing it there would be
+    /// the worse of the two.
     fn covers(&self, path: &Path, line: u32, col: u32) -> bool {
         self.lock().published.get(path).is_some_and(|list| {
             list.iter()

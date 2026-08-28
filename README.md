@@ -125,7 +125,7 @@ an index of every declaration in it.
 | Completion | Triggered by `` $ ^ % ~ @ ` > , [ ( = `` and space — procs after `~`, labels after `@`, config entries by expected type, param and enum keys, and so on. |
 | Signature help | Parameter-by-parameter help for proc, label and command calls, and for config keys. |
 | Diagnostics | Unknown identifiers, and references to files that are not in the project. |
-| Document colors | Colour swatches and a picker for `recol*` pairs in config files, and 24-bit colours in `.flo` and `.if`. |
+| Document colors | Colour swatches for `recol*` pairs in config files, and 24-bit colours in `.flo` and `.if`. Swatches only — see [Known rough edges](#known-rough-edges). |
 | Inlay hints | The five VS Code decoration managers (npc, obj, hunt, inv, enum) plus `.jm2` map annotations, rendered at end of line. |
 | Semantic tokens | Full and delta, classifying the identifiers the tree-sitter queries cannot resolve on their own. |
 | Code lens | `.jm2` section jumps — each `====` header links to the next section, and the last wraps back to the top. |
@@ -207,11 +207,20 @@ Document colors, inlay hints and code lens are **not** gated — they are legibl
 from the file's own text — so a lone `.jm2` or `.flo` opened outside a project
 still gets them.
 
-### Known rough edges pending live-Zed verification
+### Known rough edges
 
 The server is covered by unit tests and by end-to-end tests that drive it over
-a real LSP connection, but two rendering details have been reasoned about
-rather than watched in the editor:
+a real LSP connection, but how some of what it sends gets rendered is the
+client's decision:
+
+- **Colour swatches, not a colour picker.** The server implements
+  `textDocument/colorPresentation`, so the edit that writes a chosen colour
+  back into the file is built and tested — but Zed has no UI that invokes it.
+  Colours therefore show as swatches only (`editor.lsp_document_colors`); you
+  cannot click one to change the value. The VS Code extension does get a
+  picker, from the same responses.
+
+The remaining two have been reasoned about rather than watched in the editor:
 
 - **Hover HTML-ish tags.** Some hovers carry the game's own `<col=...>`-style
   tags inside their markdown; Zed's markdown renderer may swallow or mangle
@@ -255,11 +264,10 @@ directory inside the extension — that directory is generated output and is
 gitignored, so there is nothing to build by hand there.
 
 Zed also builds the extension itself (the crate at the repository root) as a
-wasm component, which needs a Rust toolchain with the `wasm32-wasip2` target:
-
-```sh
-rustup target add wasm32-wasip2
-```
+wasm component, which needs a Rust toolchain. If you installed Rust with
+`rustup`, Zed adds the `wasm32-wasip2` target itself and there is nothing to
+do; only if you manage Rust some other way do you need
+`rustup target add wasm32-wasip2` by hand.
 
 The language server is a separate native binary that Zed downloads from the
 latest GitHub release — see [Language server](#language-server) for how to
@@ -302,7 +310,11 @@ registry:
    release.yml` builds the server on five native runners and uploads
    `runescript-language-server-{aarch64,x86_64}-{apple-darwin,unknown-linux-gnu}`
    and `runescript-language-server-x86_64-pc-windows-msvc.exe`. Those asset
-   names are what `src/lib.rs` looks for — keep the two in sync.
+   names are what `asset_for` in `src/lib.rs` looks for; its unit tests
+   transcribe the workflow matrix, so the two cannot drift apart silently.
+   Windows on ARM has no runner and so no asset: there, and on 32-bit x86, the
+   extension says so and points at `binary.path` rather than hunting for a
+   download that was never built.
 
 Whenever `tree-sitter-confscript/grammar.js` or `tree-sitter-linedata/grammar.js`
 changes, re-run `npx tree-sitter-cli@0.24.7 generate` in that grammar's directory,
@@ -327,9 +339,11 @@ The following features from
   `window/showDocument` at the target line.
 
 Everything else from the VS Code extension's smart layer — hover, completion,
-go-to-definition, find-references, rename, signature help, diagnostics, colour
-pickers, decorations and CodeLens — **is** included, by way of the bundled
-language server described above.
+go-to-definition, find-references, rename, signature help, diagnostics,
+document colours, decorations and CodeLens — **is** included, by way of the
+bundled language server described above. The colours arrive as swatches rather
+than a picker, which is Zed's side of it rather than a gap here; see
+[Known rough edges](#known-rough-edges).
 
 ## License
 

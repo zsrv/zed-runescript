@@ -5,11 +5,16 @@
 //! [`World`] and the request's position: [`crate::backend`] takes the world's
 //! read lock, hands the guard in, and turns what comes back into a response.
 //!
-//! **Nothing in this module touches the filesystem.** Everything a feature
-//! reads while the world's read lock is held comes out of the caches and the
-//! open documents; a `(line, start, end)` that needs a file's text to become
-//! UTF-16 is carried out of the guard as a [`PendingLocations`] and converted
-//! afterwards. See that type for why.
+//! **Nothing in this module touches the filesystem under the world's read
+//! lock.** Everything a feature reads while the guard is held comes out of the
+//! caches and the open documents; a `(line, start, end)` that needs a file's
+//! text to become UTF-16 is carried out of the guard as a [`PendingLocations`]
+//! and converted afterwards. See that type for why.
+//!
+//! Disk reads do happen — that is what the deferral is *for*. They happen only
+//! after the guard is dropped: [`PendingLocations::resolve`] and
+//! `diagnostics::read_lines` (via `PendingDiagnostics::resolve`) both read
+//! files, and both are called from [`crate::backend`] with no lock in hand.
 
 pub mod code_lens;
 pub mod colors;

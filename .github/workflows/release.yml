@@ -1,9 +1,11 @@
 name: Release
 
 # Publishes prebuilt `runescript-language-server` binaries for every platform
-# the Zed extension knows how to download. The asset names must stay in sync
-# with the `asset_name` built in `src/lib.rs`:
-# `runescript-language-server-{arch}-{os}` — i.e. the Rust target triple.
+# the Zed extension knows how to download. The matrix below and `asset_for` in
+# `src/lib.rs` are two halves of one table and must be changed together: the
+# asset name is `runescript-language-server-{target}` — the Rust target triple,
+# which is also the runner's native target. `asset_for`'s unit tests transcribe
+# this matrix, so adding a runner without adding its arm there fails them.
 on:
   push:
     tags:
@@ -41,7 +43,7 @@ jobs:
       # involved. `server/` is its own workspace; the extension crate at the
       # repository root is not built here.
       - name: Build
-        run: cargo build --release --manifest-path server/Cargo.toml
+        run: cargo build --release --locked --manifest-path server/Cargo.toml
 
       - name: Stage asset (unix)
         if: runner.os != 'Windows'
@@ -69,6 +71,11 @@ jobs:
     name: Publish release
     needs: build
     runs-on: ubuntu-latest
+    # Only a tag push publishes. `workflow_dispatch` is for checking that the
+    # five binaries still build on a branch, and has no tag to hang a release
+    # off — `action-gh-release` would invent one from the ref and cut a junk
+    # release against it. The build job above still runs on dispatch.
+    if: startsWith(github.ref, 'refs/tags/')
     steps:
       - uses: actions/download-artifact@v4
         with:
