@@ -236,13 +236,12 @@ client's decision:
 
 The remaining two have been reasoned about rather than watched in the editor:
 
-- **Hover HTML-ish tags.** The markup the server writes itself is now plain
-  CommonMark — Zed's hover parses markdown with HTML off, so the VS Code
-  extension's `<b>`/`<i>`/`&ensp;` would have styled nothing there. What is
-  left is the game's own `<col=...>`-style tags, which arrive inside text
-  copied out of content files. They are not well-formed HTML tags, so a
-  CommonMark parser should pass them through as literal text, but that has not
-  been watched in the editor.
+- **Game `<col=...>` tags inside hover text.** Hover info sometimes includes
+  text copied out of content files, which can carry the game's own chat tags.
+  The opening `<col=ff0000>` form is not well-formed HTML, so a CommonMark
+  parser passes it through as literal text; the closing `</col>` *is* a
+  well-formed tag and may render literally or be dropped. Cosmetic either way,
+  but it has not been watched in the editor.
 - **Completion `additionalTextEdits`.** A few completions insert text away from
   the cursor as well as at it. Whether Zed applies those alongside the primary
   edit exactly as emitted has not been confirmed against the editor.
