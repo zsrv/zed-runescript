@@ -548,7 +548,7 @@ fn hovering_a_map_id_renders_the_identifiers_hover() {
         other => panic!("hover must be markdown: {other:?}"),
     };
     assert!(
-        markdown.starts_with("<b>LOC</b>&ensp;willow_tree [4]"),
+        markdown.starts_with("**LOC**\u{2002}willow_tree [4]"),
         "{markdown}"
     );
 
@@ -613,7 +613,7 @@ fn without_a_jm2_pack_a_map_id_still_hovers_and_resolves() {
         other => panic!("hover must be markdown: {other:?}"),
     };
     assert!(
-        markdown.starts_with("<b>NPC</b>&ensp;goblin [7]"),
+        markdown.starts_with("**NPC**\u{2002}goblin [7]"),
         "{markdown}"
     );
 

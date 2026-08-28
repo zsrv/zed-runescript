@@ -1,9 +1,10 @@
 //! Hover, go-to-definition and find-references.
 //!
 //! The markdown tests pin the renderer against `src/utils/markdownUtils.ts`
-//! string for string; the rest drive the three features end to end over a
-//! scanned workspace, through the LSP boundary — UTF-16 positions in, UTF-16
-//! ranges out.
+//! string for string, save for its inline HTML, which is plain CommonMark here
+//! (`hover.rs`'s module header has the why); the rest drive the three features
+//! end to end over a scanned workspace, through the LSP boundary — UTF-16
+//! positions in, UTF-16 ranges out.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -194,7 +195,7 @@ fn title_is_rendered_even_when_no_display_item_asks_for_it() {
     let identifier = identifier("a_proc", MatchTypeId::Proc);
     assert_eq!(
         hover::render(&identifier, &[], false),
-        "<b>PROC</b>&ensp;a_proc"
+        "**PROC**\u{2002}a_proc"
     );
 }
 
@@ -205,7 +206,7 @@ fn global_var_titles_use_the_file_type_uppercased() {
     identifier.file_type = "varbit".to_string();
     assert_eq!(
         hover::render(&identifier, &[], false),
-        "<b>VARBIT</b>&ensp;my_var"
+        "**VARBIT**\u{2002}my_var"
     );
 }
 
@@ -216,11 +217,11 @@ fn cert_and_pack_id_decorate_the_name_in_that_order() {
     identifier.pack_id = Some("526".to_string());
     assert_eq!(
         hover::render(&identifier, &[], true),
-        "<b>OBJ</b>&ensp;bones (cert) [526]"
+        "**OBJ**\u{2002}bones (cert) [526]"
     );
     assert_eq!(
         hover::render(&identifier, &[], false),
-        "<b>OBJ</b>&ensp;bones [526]"
+        "**OBJ**\u{2002}bones [526]"
     );
 }
 
@@ -234,20 +235,37 @@ fn info_and_value_share_a_single_separator() {
     let items = [HoverItem::Info, HoverItem::Value];
     assert_eq!(
         hover::render(&identifier, &items, false),
-        "<b>CONSTANT</b>&ensp;max_hp\n\n---\n\n<i>The cap</i>\n\nType: int"
+        "**CONSTANT**\u{2002}max_hp\n\n---\n\n*The cap*\n\nType: int"
     );
 
     // An item the display list does not ask for is never rendered.
     assert_eq!(
         hover::render(&identifier, &[HoverItem::Value], false),
-        "<b>CONSTANT</b>&ensp;max_hp\n\n---\n\nType: int"
+        "**CONSTANT**\u{2002}max_hp\n\n---\n\nType: int"
     );
     // Nor is an empty one: `if (... && identifier.info)` is a truthiness test.
     identifier.info = Some(String::new());
     identifier.value = None;
     assert_eq!(
         hover::render(&identifier, &items, false),
-        "<b>CONSTANT</b>&ensp;max_hp"
+        "**CONSTANT**\u{2002}max_hp"
+    );
+}
+
+#[test]
+fn multi_paragraph_info_is_italicised_paragraph_by_paragraph() {
+    // **A deviation from the reference**, forced by dropping its inline HTML:
+    // `<i>` spanned blank lines, CommonMark emphasis does not, and half of
+    // `configKeyInfo.ts` is multi-paragraph. One `*…*` around the lot would
+    // print two literal asterisks and italicise nothing, so each paragraph is
+    // wrapped on its own — and any `**bold**` inside it still nests.
+    let mut identifier = identifier("protect", MatchTypeId::ConfigKey);
+    identifier.info = Some("Requires protected access\n\nDefault **true**".to_string());
+    assert_eq!(
+        hover::render(&identifier, &[HoverItem::Info], false),
+        "**CONFIG_KEY**\u{2002}protect\
+         \n\n---\
+         \n\n*Requires protected access*\n\n*Default **true***"
     );
 }
 
@@ -268,7 +286,7 @@ fn signature_fences_carry_the_match_types_language_and_skip_empty_halves() {
     });
     assert_eq!(
         hover::render(&identifier, &[HoverItem::Signature], false),
-        "<b>PROC</b>&ensp;a_proc\
+        "**PROC**\u{2002}a_proc\
          \n```runescript\nparams: int $count\n```\n\
          \n```runescript\nreturns: int\n```\n"
     );
@@ -277,7 +295,7 @@ fn signature_fences_carry_the_match_types_language_and_skip_empty_halves() {
     identifier.signature = Some(Signature::default());
     assert_eq!(
         hover::render(&identifier, &[HoverItem::Signature], false),
-        "<b>PROC</b>&ensp;a_proc"
+        "**PROC**\u{2002}a_proc"
     );
 }
 
@@ -289,19 +307,19 @@ fn code_blocks_use_the_match_types_language_and_render_even_when_empty() {
     identifier.block = Some("name=Goblin".to_string());
     assert_eq!(
         hover::render(&identifier, &[HoverItem::Codeblock], false),
-        "<b>NPC</b>&ensp;goblin\n```npcconfig\nname=Goblin\n```\n"
+        "**NPC**\u{2002}goblin\n```npcconfig\nname=Goblin\n```\n"
     );
 
     identifier.block = Some(String::new());
     assert_eq!(
         hover::render(&identifier, &[HoverItem::Codeblock], false),
-        "<b>NPC</b>&ensp;goblin\n```npcconfig\n\n```\n"
+        "**NPC**\u{2002}goblin\n```npcconfig\n\n```\n"
     );
 
     identifier.block = None;
     assert_eq!(
         hover::render(&identifier, &[HoverItem::Codeblock], false),
-        "<b>NPC</b>&ensp;goblin"
+        "**NPC**\u{2002}goblin"
     );
 }
 
@@ -318,9 +336,9 @@ fn hover_on_a_proc_reference_renders_title_info_and_signature() {
     let hover = hover::hover(&world, &uri, pos_of(B_RS2, 1, "a_proc")).expect("hover on a_proc");
     assert_eq!(
         markdown(&hover),
-        "<b>PROC</b>&ensp;a_proc\
+        "**PROC**\u{2002}a_proc\
          \n\n---\
-         \n\n<i>Does a thing</i>\
+         \n\n*Does a thing*\
          \n```runescript\nparams: int $count\n```\n\
          \n```runescript\nreturns: int\n```\n"
     );
@@ -348,7 +366,7 @@ fn hover_on_a_config_reference_filters_the_block_by_config_inclusions() {
     let hover = hover::hover(&world, &uri, pos_of(C_RS2, 1, "goblin")).expect("hover on goblin");
     assert_eq!(
         markdown(&hover),
-        "<b>NPC</b>&ensp;goblin [0]\
+        "**NPC**\u{2002}goblin [0]\
          \n```npcconfig\nname=Goblin\ndesc=An ugly goblin.\ncategory=goblin_cat\n```\n",
         "only name/desc/category survive NPC's configInclusions"
     );
@@ -367,7 +385,7 @@ fn hover_of_a_non_cached_type_builds_its_identifier_on_the_fly() {
         hover::hover(&world, &uri, pos_of(C_RS2, 1, "0_50_50_0_0")).expect("hover on a coord");
     assert_eq!(
         markdown(&hover),
-        "<b>COORDINATES</b>&ensp;0_50_50_0_0\n\n---\n\nAbsolute coordinates: (3200, 3200)"
+        "**COORDINATES**\u{2002}0_50_50_0_0\n\n---\n\nAbsolute coordinates: (3200, 3200)"
     );
 }
 
@@ -722,9 +740,9 @@ fn a_pack_value_with_a_separator_answers_across_its_whole_length() {
             .unwrap_or_else(|| panic!("no hover at column {character}"));
         assert_eq!(
             markdown(&hover),
-            "<b>COMPONENT</b>&ensp;msg [0]\
+            "**COMPONENT**\u{2002}msg [0]\
              \n\n---\
-             \n\n<i>A component of the <b>chatbox</b> interface</i>"
+             \n\n*A component of the **chatbox** interface*"
         );
     }
     // The key half of the line is not a value and answers nothing.

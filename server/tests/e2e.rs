@@ -312,8 +312,8 @@ fn hover_definition_and_references_over_the_wire() {
         .pointer("/contents/value")
         .and_then(|v| v.as_str())
         .unwrap_or_else(|| panic!("hover has no markdown: {hover}"));
-    assert!(markdown.contains("<b>PROC</b>&ensp;a_proc"), "{markdown}");
-    assert!(markdown.contains("<i>Does a thing</i>"), "{markdown}");
+    assert!(markdown.contains("**PROC**\u{2002}a_proc"), "{markdown}");
+    assert!(markdown.contains("*Does a thing*"), "{markdown}");
     assert!(
         markdown.contains("```runescript\nparams: int $count\n```"),
         "{markdown}"
@@ -402,7 +402,7 @@ fn hover_definition_and_references_over_the_wire() {
         .unwrap_or_else(|| panic!("hover has no markdown: {hover}"));
     assert_eq!(
         markdown,
-        "<b>NPC</b>&ensp;goblin [0]\
+        "**NPC**\u{2002}goblin [0]\
          \n```npcconfig\nname=Goblin\ndesc=An ugly goblin.\ncategory=goblin_cat\n```\n",
         "{markdown}"
     );
@@ -1102,7 +1102,7 @@ fn map_code_lens_command_and_hover_over_the_wire() {
         .and_then(|v| v.as_str())
         .unwrap_or_else(|| panic!("hover over a map id: {hover}"));
     assert!(
-        value.starts_with("<b>LOC</b>&ensp;willow_tree [4]"),
+        value.starts_with("**LOC**\u{2002}willow_tree [4]"),
         "{value}"
     );
 

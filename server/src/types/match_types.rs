@@ -173,7 +173,10 @@ pub enum PostProcessor {
 /// One renderable line of a hover popup — `src/enum/hoverDisplayItems.ts`.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum HoverItem {
-    /// `<img>fileType.png</img> <b>matchType.id</b> identifier.name`
+    /// `matchType.id` in bold, then `identifier.name` — the reference's
+    /// `<img>fileType.png</img> <b>matchType.id</b> identifier.name`, whose
+    /// icon is not ported and whose bold is markdown here
+    /// ([`crate::features::hover`]).
     Title,
     /// `identifier.info`, italicised.
     Info,

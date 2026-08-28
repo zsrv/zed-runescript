@@ -1,13 +1,33 @@
 //! `textDocument/hover` — `src/provider/hoverProvider.ts` and
 //! `src/utils/markdownUtils.ts`.
 //!
-//! The rendered value is the reference's `MarkdownString`, character for
-//! character: `<b>…</b>` and `<i>…</i>` (VS Code renders them because
-//! `markdownBase` sets `supportHtml`), `&ensp;` between the title's two
-//! halves, and `appendCodeblock`'s `"\n```{language}\n{code}\n```\n"`.
-//! Fidelity is deliberate — a client that does not render inline HTML shows
-//! the tags, which is a rendering decision to revisit with real Zed output,
-//! not something to silently diverge on here.
+//! The rendered value follows the reference's `MarkdownString` in structure —
+//! the `---` rule, the body order, `appendCodeblock`'s
+//! `"\n```{language}\n{code}\n```\n"` — but **deliberately deviates on markup**.
+//!
+//! The reference emits inline HTML (`<b>…</b>`, `<i>…</i>`, `&ensp;`) and
+//! relies on VS Code's `supportHtml` `MarkdownString`, a VS Code-ism with no
+//! LSP equivalent: `MarkupKind::Markdown` says CommonMark and nothing more.
+//! Zed's hover popover (`crates/editor/src/hover_popover.rs:665`) builds a
+//! `Markdown::new(…)` with `MarkdownOptions::default()`, whose `parse_html` is
+//! `false` (`crates/markdown/src/markdown.rs:518-524`); with it off, inline
+//! HTML never styles anything — the tags arrive as `InlineHtml` events that
+//! are rendered literally or dropped (`crates/markdown/src/parser.rs:654-658`).
+//! Entities such as `&ensp;` are decoded by pulldown-cmark regardless, so they
+//! would survive, but nothing around them would be bold or italic.
+//!
+//! So the markup is plain CommonMark: `**bold**`, `*italic*`, and a literal
+//! U+2002 EN SPACE where the reference wrote `&ensp;`. Both clients render the
+//! intended emphasis from it; only the transport differs.
+//!
+//! **Escaping is deliberately not done.** A title's two halves are a match
+//! type label and a RuneScript identifier, whose charset is `[A-Za-z0-9_+.:]`
+//! — `*` cannot occur, and `_` does not open intraword emphasis in CommonMark
+//! — plus the `(cert)` and `[id]` decorations, and `[123]` with no `(` after
+//! it is not a link. Info text is free text from a `// desc:` comment; the
+//! reference injects it into markdown unescaped too, and it is authored by the
+//! same people who read it, so it stays verbatim rather than gaining an
+//! escaping layer this port has no reference for.
 //!
 //! The `isMapFile` branch (`:22-23`) routes to [`map_hover`]; `appendDebug`
 //! (`:92-103`, dev mode only) is not ported.
@@ -171,17 +191,45 @@ fn append_title(markdown: &mut String, identifier: &Identifier, cert: bool) {
     } else {
         identifier.match_id.to_string()
     };
-    markdown.push_str(&format!("<b>{label}</b>&ensp;{name}"));
+    // `<b>{label}</b>&ensp;{name}` in the reference — see the module header.
+    markdown.push_str(&format!("**{label}**\u{2002}{name}"));
 }
 
-/// `appendInfo` — `markdownUtils.ts:25-29`.
+/// `appendInfo` — `markdownUtils.ts:25-29`, whose `<i>{info}</i>` is `*…*`
+/// here (module header).
+///
+/// The emphasis is applied per paragraph rather than around the whole string:
+/// several info texts are multi-paragraph (`configKeyInfo.ts` writes `\n\n`
+/// into half of its entries) and CommonMark emphasis cannot span a blank line,
+/// so one pair of `*` around the lot would leave two literal asterisks on the
+/// screen and no italics at all. HTML had no such rule, which is why the
+/// reference could get away with wrapping once.
 fn append_info(markdown: &mut String, identifier: &Identifier, items: &[HoverItem]) {
     if !items.contains(&HoverItem::Info) {
         return;
     }
     if let Some(info) = identifier.info.as_deref().filter(|info| !info.is_empty()) {
-        append_body(markdown, &format!("<i>{info}</i>"));
+        append_body(markdown, &emphasise(info));
     }
+}
+
+/// `*…*` around each blank-line-separated paragraph of `text`.
+///
+/// Each paragraph is trimmed before it is wrapped: a closing `*` preceded by
+/// whitespace is not a valid emphasis closer, so a stray trailing space would
+/// otherwise turn the whole paragraph back into literal asterisks.
+fn emphasise(text: &str) -> String {
+    text.split("\n\n")
+        .map(|paragraph| {
+            let paragraph = paragraph.trim();
+            if paragraph.is_empty() {
+                String::new()
+            } else {
+                format!("*{paragraph}*")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 /// `appendValue` — `markdownUtils.ts:31-35`.

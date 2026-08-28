@@ -317,7 +317,7 @@ fn dbtable_columns_are_declared_and_prefixed_with_their_table() {
     assert_eq!(column.full_name(), "loot_table:reward");
     assert_eq!(
         column.info.as_deref(),
-        Some("A column of the <b>loot_table</b> table")
+        Some("A column of the **loot_table** table")
     );
     assert_eq!(column.block.as_deref(), Some("Field types: obj"));
     assert_eq!(
@@ -389,7 +389,7 @@ fn interface_components_are_prefixed_with_the_file_name() {
     assert_eq!(component.name, "main_layer");
     assert_eq!(
         component.info.as_deref(),
-        Some("A component of the <b>bank</b> interface")
+        Some("A component of the **bank** interface")
     );
 
     let declared = &world.matched("/w/interface/bank.if", "[main_layer]")[0];
@@ -511,7 +511,7 @@ fn category_triggers_strip_their_leading_underscore() {
             .identifier("watersource", MatchTypeId::Category)
             .value
             .as_deref(),
-        Some("This script applies to all <b>LOC</b> with `category=watersource`")
+        Some("This script applies to all **LOC** with `category=watersource`")
     );
 }
 
@@ -720,7 +720,7 @@ fn reference_only_identifiers_are_processed_without_a_declaration() {
     // fileNamePostProcessor — postProcessors.ts:106-108.
     assert_eq!(
         iden.info.as_deref(),
-        Some("Refers to the file <b>m50_50.jm2</b>")
+        Some("Refers to the file **m50_50.jm2**")
     );
     assert_eq!(iden.file_type, "jm2");
     assert!(iden.declaration.is_none());

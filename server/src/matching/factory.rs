@@ -359,6 +359,12 @@ fn trigger_post(identifier: &mut Identifier) {
 }
 
 /// `categoryPostProcessor` — `postProcessors.ts:69-74`.
+///
+/// The post-processors below build hover text, so their emphasis is `**…**`
+/// where the reference wrote `<b>…</b>` — see [`crate::features::hover`]. Both
+/// the value and the info they set are dropped into the hover markdown as-is:
+/// the value plainly, the info wrapped in `*…*`, which nests around `**…**`
+/// exactly as intended.
 fn category_post(identifier: &mut Identifier) {
     let (Some(match_id), Some(name)) = (
         identifier.extra.match_id,
@@ -367,7 +373,7 @@ fn category_post(identifier: &mut Identifier) {
         return;
     };
     identifier.value = Some(format!(
-        "This script applies to all <b>{match_id}</b> with `category={name}`"
+        "This script applies to all **{match_id}** with `category={name}`"
     ));
 }
 
@@ -377,7 +383,7 @@ fn component_post(identifier: &mut Identifier) {
         // Unreachable: `response()` guarantees the colon for COMPONENT.
         return;
     };
-    identifier.info = Some(format!("A component of the <b>{interface}</b> interface"));
+    identifier.info = Some(format!("A component of the **{interface}** interface"));
     identifier.name = component.to_string();
 }
 
@@ -387,7 +393,7 @@ fn row_post(identifier: &mut Identifier) {
         return;
     };
     let table = code.split('=').nth(1).unwrap_or_default().to_string();
-    identifier.info = Some(format!("A row in the <b>{table}</b> table"));
+    identifier.info = Some(format!("A row in the **{table}** table"));
     identifier.block = None;
     identifier.extra = crate::matching::Extra {
         table: Some(table),
@@ -403,7 +409,7 @@ fn column_post(identifier: &mut Identifier) {
     let Some((table, column)) = identifier.name.split_once(':') else {
         return;
     };
-    identifier.info = Some(format!("A column of the <b>{table}</b> table"));
+    identifier.info = Some(format!("A column of the **{table}** table"));
     identifier.name = column.to_string();
 
     let Some(code) = identifier.block.clone() else {
@@ -440,7 +446,7 @@ fn column_post(identifier: &mut Identifier) {
 /// `fileNamePostProcessor` — `postProcessors.ts:106-108`.
 fn file_name_post(identifier: &mut Identifier) {
     identifier.info = Some(format!(
-        "Refers to the file <b>{}.{}</b>",
+        "Refers to the file **{}.{}**",
         identifier.name, identifier.file_type
     ));
 }
@@ -466,6 +472,10 @@ fn tail_of_key(code: &str, key: &str) -> String {
 // --------------------------------------------------------------------------
 // info tables — `src/resource/configKeyInfo.ts`, `src/resource/triggerInfo.ts`
 // --------------------------------------------------------------------------
+//
+// The reference's emphasis in these texts is `<b>…</b>`; here it is `**…**`,
+// for the reason [`crate::features::hover`] gives — these strings end up in
+// `identifier.info`, and the hover markdown is CommonMark with no HTML.
 
 /// `configKeyInfo` — `configKeyInfo.ts:119-136`, with the CSV keys expanded.
 static CONFIG_KEY_INFO: [(&str, &[(&str, &str)]); 16] = [
@@ -483,7 +493,7 @@ static CONFIG_KEY_INFO: [(&str, &[(&str, &str)]); 16] = [
     ),
     (
         "protect",
-        &[("varp", "If the player variable should require protected access\n\nDefault value <b>true</b> (acceptable values: true/yes, false/no)\n\nProtected means a script can not <b>write</b> to it without sole access, but a varp can always be <b>read</b> regardless of the protection.")],
+        &[("varp", "If the player variable should require protected access\n\nDefault value **true** (acceptable values: true/yes, false/no)\n\nProtected means a script can not **write** to it without sole access, but a varp can always be **read** regardless of the protection.")],
     ),
     (
         "clientcode",
@@ -494,7 +504,7 @@ static CONFIG_KEY_INFO: [(&str, &[(&str, &str)]); 16] = [
     ),
     (
         "transmit",
-        &[("varp", "If a player variable should be transmitted to the client\n\nDefault value <b>false</b> (acceptable values: true/yes, false/no)\n\nThe main use for this property is in conjunction with interfaces.")],
+        &[("varp", "If a player variable should be transmitted to the client\n\nDefault value **false** (acceptable values: true/yes, false/no)\n\nThe main use for this property is in conjunction with interfaces.")],
     ),
     (
         "stock",
@@ -513,7 +523,7 @@ static CONFIG_KEY_INFO: [(&str, &[(&str, &str)]); 16] = [
     ),
     (
         "category",
-        &[("any", "The category this $TYPE belongs to, multiple categories are possible\n\nCan be used with category engine commands such as <b>inv_totalcat</b>\n\nAlso can be used in triggers by preceeding the category with an underscore (_)\n\nEx: [oplocu,_watersource] is a script which applies to all items with the category 'watersource'")],
+        &[("any", "The category this $TYPE belongs to, multiple categories are possible\n\nCan be used with category engine commands such as **inv_totalcat**\n\nAlso can be used in triggers by preceeding the category with an underscore (_)\n\nEx: [oplocu,_watersource] is a script which applies to all items with the category 'watersource'")],
     ),
     ("basevar", &[("varbit", "The base varp backing this varbit.")]),
     (
