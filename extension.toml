@@ -3,7 +3,7 @@ name = "RuneScript"
 version = "0.1.0"
 schema_version = 1
 authors = ["zsrv <zsrv@devlan.net>"]
-description = "RuneScript and LostCity config file support."
+description = "RuneScript support."
 repository = "https://github.com/zsrv/zed-runescript"
 snippets = ["./snippets/runescript.json"]
 

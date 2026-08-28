@@ -34,7 +34,7 @@
   "metadata": {
     "version": "0.1.0",
     "license": "MIT",
-    "description": "Tree-sitter grammar for LostCity config files",
+    "description": "Tree-sitter grammar for RuneScript config files",
     "links": {
       "repository": "https://github.com/zsrv/zed-runescript",
       "homepage": "https://github.com/zsrv/zed-runescript"

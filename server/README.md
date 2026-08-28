@@ -1,8 +1,7 @@
 # runescript-language-server
 
-A Rust LSP server for the RuneScript / LostCity config file family, ported from
-the [RuneScriptLanguage VS Code extension][ref] and wired into this Zed
-extension.
+A Rust LSP server for RuneScript, ported from the
+[RuneScriptLanguage VS Code extension][ref] and wired into this Zed extension.
 
 ```sh
 cd server

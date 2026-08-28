@@ -15,7 +15,7 @@
   "metadata": {
     "version": "0.1.0",
     "license": "MIT",
-    "description": "Flat tokenizer grammar for LostCity line-oriented data files",
+    "description": "Flat tokenizer grammar for RuneScript line-oriented data files",
     "links": {
       "repository": "https://github.com/zsrv/zed-runescript",
       "homepage": "https://github.com/zsrv/zed-runescript"

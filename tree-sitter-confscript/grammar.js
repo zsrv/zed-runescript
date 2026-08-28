@@ -1,4 +1,4 @@
-// Minimal line-oriented grammar for LostCity config files
+// Minimal line-oriented grammar for RuneScript config files
 // (.obj, .loc, .npc, .enum, .varp, ..., .constant, .if, .flo, .pack).
 //
 // Shape: `[section]` headers, `key=value,value,...` properties,
