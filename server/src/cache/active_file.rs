@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 
 use super::identifiers::{Identifier, IdentifierCache, IdentifierKey};
 use super::line_reference::{find_match_in_range, DataRange, LineReferenceCache};
+use crate::matching::matchers::has_config_declaration;
 use crate::matching::MatchResult;
 use crate::tokenizer::{LineTokens, OperatorToken, Word};
 use crate::types::{data_type_to_match_id, type_from_str, MatchTypeId};
@@ -474,19 +475,4 @@ fn is_queue_call(name: &str) -> bool {
     };
     head.bytes()
         .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-}
-
-/// `CONFIG_DECLARATION_REGEX` — `src/enum/regex.ts:18`: `/\[[^\]]+\]/`.
-fn has_config_declaration(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while let Some(open) = bytes[i..].iter().position(|&byte| byte == b'[') {
-        let start = i + open + 1;
-        match bytes[start..].iter().position(|&byte| byte == b']') {
-            Some(0) => i = start,
-            Some(_) => return true,
-            None => return false,
-        }
-    }
-    false
 }

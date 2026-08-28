@@ -193,6 +193,12 @@ impl IdentifierCache {
         self.map.get(&(name.to_string(), match_id))
     }
 
+    /// `get`, for the one caller that writes back through it: `setConstantTypes`
+    /// (`matchingEngine.ts:216-224`) mutates the cached identifier in place.
+    pub fn get_mut(&mut self, name: &str, match_id: MatchTypeId) -> Option<&mut Identifier> {
+        self.map.get_mut(&(name.to_string(), match_id))
+    }
+
     /// `getByKey` — `identifierCache.ts:38-40`.
     pub fn get_by_key(&self, key: &IdentifierKey) -> Option<&Identifier> {
         self.map.get(key)

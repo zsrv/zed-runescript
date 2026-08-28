@@ -605,3 +605,106 @@ fn mode_follows_the_file_kind() {
     assert_eq!(Mode::for_kind(FileKind::Obj), Mode::Config);
     assert_eq!(Mode::for_kind(FileKind::Pack), Mode::Config);
 }
+
+// --------------------------------------------------------------------------
+// tokenizer quirks the matchers depend on (task 2 carry)
+// --------------------------------------------------------------------------
+
+#[test]
+fn quirk_bare_paren_after_a_completed_call_repushes_the_last_word() {
+    // `(` pushes `lastWord` onto the call stack unconditionally
+    // (lineParser.ts:602-610), and `lastWord` is whatever word was finalized
+    // last — including one finalized by the *previous* call's `)`. So the
+    // arguments of a parenthesised group that follows a completed call are
+    // attributed to that call's last argument.
+    let t = parse("~foo(bar) (baz);", Mode::Script);
+    assert_eq!(values(&t), ["foo", "bar", "baz"]);
+
+    let bar = word(&t, "bar");
+    assert_eq!(bar.call_name.as_deref(), Some("foo"));
+    assert_eq!(bar.call_name_index, Some(0));
+
+    let baz = word(&t, "baz");
+    assert_eq!(baz.call_name.as_deref(), Some("bar"));
+    assert_eq!(baz.call_name_index, Some(1));
+    assert_eq!(baz.param_index, Some(0));
+    assert_eq!(baz.paren_depth, 1);
+}
+
+#[test]
+fn interpolation_commas_above_the_tag_depth_do_advance_the_param_index() {
+    // The positive half of lineParser.ts:624-633: the interpolation opened at
+    // paren depth 1 (inside `mes(`), and `tostring(` took the depth to 2, so
+    // this comma separates *call* arguments and advances the param index.
+    let t = parse(r#"mes("<tostring($a, $b)>");"#, Mode::Script);
+    assert_eq!(values(&t), ["mes", "tostring", "a", "b"]);
+
+    let a = word(&t, "a");
+    assert_eq!(a.call_name.as_deref(), Some("tostring"));
+    assert_eq!(a.param_index, Some(0));
+    assert!(a.in_interpolation);
+
+    let b = word(&t, "b");
+    assert_eq!(b.call_name.as_deref(), Some("tostring"));
+    assert_eq!(b.param_index, Some(1));
+    assert!(b.in_interpolation);
+}
+
+// --------------------------------------------------------------------------
+// snapshot parsing (lineParser.ts:250-305)
+// --------------------------------------------------------------------------
+
+#[test]
+fn state_snapshot_parse_leaves_the_start_state_untouched() {
+    let lines = vec![
+        "[proc,demo]".to_string(),
+        "~inner(\"open".to_string(),
+        "still open\");".to_string(),
+    ];
+    let (_, states) = parse_file(&lines, Mode::Script, &Trie::new());
+    let before = states[1].clone();
+    assert!(before.in_string);
+
+    let words = parse_line_with_state_snapshot(
+        &lines[2],
+        2,
+        Mode::Script,
+        &states[1],
+        &Trie::new(),
+    );
+    // The line begins inside the string opened on line 1, so its text is
+    // string content rather than code.
+    assert!(words.iter().all(|w| w.value != "still"));
+    assert_eq!(states[1], before, "the snapshot must not mutate the state");
+}
+
+#[test]
+fn call_state_at_position_reports_the_enclosing_call() {
+    let line = "~do_thing(1, ";
+    let state = ParserState::new();
+    let call = get_call_state_at_position(line, 0, 13, Mode::Script, &state, &Trie::new());
+    assert_eq!(call.call_name.as_deref(), Some("do_thing"));
+    assert_eq!(call.call_name_index, Some(0));
+    assert_eq!(call.param_index, Some(1));
+    assert_eq!(call.paren_depth, 1);
+    assert_eq!(state, ParserState::new());
+
+    // Before the `(` there is no call at all.
+    let call = get_call_state_at_position(line, 0, 5, Mode::Script, &state, &Trie::new());
+    assert_eq!(call.call_name, None);
+    assert_eq!(call.paren_depth, 0);
+}
+
+#[test]
+fn call_state_clamps_the_character_offset() {
+    let line = "mes(\"hi\");";
+    let state = ParserState::new();
+    // Past the end of the line, and into the middle of a multi-byte char.
+    let call = get_call_state_at_position(line, 0, 999, Mode::Script, &state, &Trie::new());
+    assert_eq!(call.paren_depth, 0);
+
+    let line = "mes(\u{e9}";
+    let call = get_call_state_at_position(line, 0, 5, Mode::Script, &state, &Trie::new());
+    assert_eq!(call.call_name.as_deref(), Some("mes"));
+    assert_eq!(call.paren_depth, 1);
+}

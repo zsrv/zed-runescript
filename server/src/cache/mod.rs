@@ -17,6 +17,7 @@ pub use ids::IdCache;
 pub use line_reference::{find_match_in_range, DataRange, LineReferenceCache};
 pub use project_files::ProjectFiles;
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 /// The four workspace-wide caches that are rebuilt together.
@@ -30,6 +31,13 @@ pub struct Caches {
     pub ids: IdCache,
     pub completion: CompletionCache,
     pub active: ActiveFileCache,
+    /// `observedConfigKeys` — `src/resource/configKeys.ts:78-93`: every config
+    /// key name the matcher has ever seen, which the config completion
+    /// provider offers. The reference keeps it in the config-key resource
+    /// module and never clears it; it is here because it is workspace state
+    /// with exactly the caches' lifetime, and [`Caches::clear`] deliberately
+    /// leaves it alone for the same reason the reference does.
+    pub observed_config_keys: BTreeSet<String>,
 }
 
 impl Caches {

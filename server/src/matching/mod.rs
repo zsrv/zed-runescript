@@ -14,11 +14,20 @@
 //!   the line text plus the word, so matchers compute them; nothing that
 //!   *outlives* a match ever reads them.
 
+pub mod factory;
+pub mod matchers;
+pub mod operators;
+
 use std::path::{Path, PathBuf};
 
+use crate::cache::{Caches, IdentifierCache, ProjectFiles};
 use crate::filetype::FileKind;
-use crate::tokenizer::Word;
-use crate::types::MatchTypeId;
+use crate::tokenizer::{
+    parse_line_with_state_snapshot, ExceptionTrie, LineTokens, Mode, ParserState, Word,
+};
+use crate::types::{match_type, MatchTypeId, Type};
+
+use matchers::{Ctx, Env, Matcher};
 
 /// `getFileInfo` — `src/utils/fileUtils.ts:32-35`.
 ///
@@ -160,3 +169,418 @@ impl MatchResult {
         )
     }
 }
+
+/// `ConfigLineData` — `src/types.ts:323-327`: the shape of one config line,
+/// as far as it could be resolved. Signature help renders it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigLineData {
+    pub key: String,
+    /// The type keyword of each parameter — with the first slot replaced by
+    /// the literal first-parameter word for `FirstParam` vararg keys.
+    pub params: Vec<String>,
+    /// The word index the line data was resolved for.
+    pub index: u32,
+}
+
+/// `Engine` — `matchingEngine.ts:29-32`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Engine {
+    Config,
+    Runescript,
+}
+
+impl Engine {
+    /// The engine a file kind is matched with. The reference derives this from
+    /// `fileInfo.type === 'rs2'`; see [`FileInfo::is_rs2_family`] for why this
+    /// port asks the family instead.
+    pub fn for_file(file: &FileInfo) -> Engine {
+        if file.is_rs2_family() {
+            Engine::Runescript
+        } else {
+            Engine::Config
+        }
+    }
+
+    /// The matcher list for a pass — `matchingEngine.ts:157`.
+    pub fn matchers(self, declarations_only: bool) -> &'static [Matcher] {
+        match (self, declarations_only) {
+            (Engine::Config, false) => &matchers::CONFIG_FULL,
+            (Engine::Config, true) => &matchers::CONFIG_DECLARATIONS,
+            (Engine::Runescript, false) => &matchers::RUNESCRIPT_FULL,
+            (Engine::Runescript, true) => &matchers::RUNESCRIPT_DECLARATIONS,
+        }
+    }
+}
+
+/// The arguments of `matchFile` — `matchingEngine.ts:81`.
+///
+/// `tokens` is what the reference calls the `ParsedFile`. It is cloned into
+/// the active-file cache by [`match_file`], exactly as `parseFile` +
+/// `initActiveFilecache` do (`manager.ts:89-90`).
+pub struct FileMatch<'a> {
+    pub path: &'a Path,
+    pub lines: &'a [String],
+    pub tokens: &'a [LineTokens],
+    pub declarations_only: bool,
+    /// An explicit engine, overriding the one the file kind implies.
+    pub engine: Option<Engine>,
+}
+
+/// `matchFile` — `matchingEngine.ts:81-122`.
+///
+/// Finds every match in a file, records it in the active-file cache, and
+/// builds and caches the identifiers it names. The active-file cache is
+/// re-initialised for this file first, because every matcher that asks a
+/// question about the file's structure — block scope, switch statement type,
+/// call signature — asks it of that cache.
+///
+/// **Engine-selection fix.** `matchingEngine.ts:85` reads
+/// `engineOverride ?? isRunescript ? Runescript : Config`, which JavaScript
+/// parses as `(engineOverride ?? isRunescript) ? Runescript : Config` — so any
+/// override, *including `Engine.Config`*, selects the RuneScript engine. The
+/// intent is plainly the parenthesisation below, and that is what this port
+/// implements. Nothing in the reference passes an override, so the bug is
+/// unobservable there.
+pub fn match_file(
+    request: FileMatch<'_>,
+    caches: &mut Caches,
+    project: &ProjectFiles,
+) -> Vec<MatchResult> {
+    let file = FileInfo::from_path(request.path);
+    let is_runescript = file.is_rs2_family();
+    let engine = request.engine.unwrap_or_else(|| Engine::for_file(&file));
+
+    caches.active.init(request.path.to_path_buf(), request.tokens.to_vec());
+
+    // Scripts may be referenced above their own declaration, so every trigger
+    // definition line is matched before anything else (`:89-98`).
+    let numbered: Vec<u32> = request
+        .tokens
+        .iter()
+        .enumerate()
+        .filter(|(_, tokens)| !tokens.words.is_empty())
+        .map(|(line, _)| line as u32)
+        .collect();
+    let line_order: Vec<u32> = if is_runescript {
+        let is_trigger_line = |line: &u32| {
+            request.lines.get(*line as usize).is_some_and(|text| {
+                text.starts_with('[') && matchers::is_trigger_definition(text)
+            })
+        };
+        let (triggers, others): (Vec<u32>, Vec<u32>) = numbered.into_iter().partition(is_trigger_line);
+        triggers.into_iter().chain(others).collect()
+    } else {
+        numbered
+    };
+
+    let mut file_matches: Vec<MatchResult> = Vec::new();
+    let Caches {
+        identifiers,
+        ids,
+        completion,
+        active,
+        observed_config_keys,
+    } = caches;
+
+    for line_num in line_order {
+        let line_text = request
+            .lines
+            .get(line_num as usize)
+            .map_or("", String::as_str);
+        let words = &request.tokens[line_num as usize].words;
+
+        for word_index in 0..words.len() {
+            let ctx = Ctx::new(&file, line_text, line_num, words, word_index);
+            let env = Env {
+                identifiers,
+                active,
+                project,
+            };
+            let Some(result) = match_word(ctx, request.path, engine, request.declarations_only, &env)
+            else {
+                continue;
+            };
+            // `learnConfigKey` — `configMatcher.ts:19`. The reference calls it
+            // from inside the matcher; the CONFIG_KEY branch there is the only
+            // one that produces a CONFIG_KEY match, so recording every such
+            // match learns exactly the same set of keys.
+            if result.context.match_type == MatchTypeId::ConfigKey {
+                observed_config_keys.insert(result.word.clone());
+            }
+            active.process_match(result.clone(), identifiers);
+            factory::build_and_cache_identifier(
+                &result,
+                request.lines,
+                identifiers,
+                completion,
+                ids,
+            );
+            file_matches.push(result);
+        }
+
+        if is_runescript {
+            let inferred = operators::match_from_operators(
+                &file,
+                request.path,
+                line_num,
+                line_text,
+                words,
+                &request.tokens[line_num as usize].operators,
+                active,
+                identifiers,
+            );
+            if inferred.is_empty() {
+                continue;
+            }
+            active.insert_line_matches(inferred.clone());
+            for result in &inferred {
+                factory::build_and_cache_identifier(
+                    result,
+                    request.lines,
+                    identifiers,
+                    completion,
+                    ids,
+                );
+            }
+            file_matches.extend(inferred);
+        }
+    }
+
+    set_constant_types(&file_matches, identifiers);
+    file_matches
+}
+
+/// The arguments of `singleWordMatch` — `matchingEngine.ts:135`.
+pub struct WordMatch<'a> {
+    pub path: &'a Path,
+    pub line: &'a str,
+    pub line_num: u32,
+    /// The byte column of the word to match.
+    pub column: u32,
+    /// The tokenizer state at the end of the previous line — `states[n - 1]`
+    /// from [`crate::tokenizer::parse_file`], or the default for line 0.
+    pub start_state: &'a ParserState,
+    pub declarations_only: bool,
+    pub engine: Option<Engine>,
+}
+
+/// `singleWordMatch` — `matchingEngine.ts:135-140`, composed with
+/// `parseLineWithStateSnapshot` and `getWordAtIndex` the way its callers are.
+///
+/// Matches one word without recording anything: completion and signature help
+/// use it to resolve a line the caches were not built from (a sentinel word
+/// the user has not finished typing, say).
+pub fn single_word_match(
+    request: WordMatch<'_>,
+    caches: &Caches,
+    project: &ProjectFiles,
+    exceptions: &ExceptionTrie,
+) -> Option<MatchResult> {
+    let file = FileInfo::from_path(request.path);
+    let mode = file.kind().map_or(Mode::Config, Mode::for_kind);
+    let words = parse_line_with_state_snapshot(
+        request.line,
+        request.line_num,
+        mode,
+        request.start_state,
+        exceptions,
+    );
+    let word_index = words
+        .iter()
+        .position(|word| request.column >= word.start && request.column <= word.end)?;
+
+    let engine = request.engine.unwrap_or_else(|| Engine::for_file(&file));
+    let ctx = Ctx::new(&file, request.line, request.line_num, &words, word_index);
+    let env = Env {
+        identifiers: &caches.identifiers,
+        active: &caches.active,
+        project,
+    };
+    match_word(ctx, request.path, engine, request.declarations_only, &env)
+}
+
+/// `matchWord` — `matchingEngine.ts:149-164`.
+fn match_word(
+    mut ctx: Ctx<'_>,
+    path: &Path,
+    engine: Engine,
+    declarations_only: bool,
+    env: &Env<'_>,
+) -> Option<MatchResult> {
+    // `null` is a literal of every type, and is short-circuited before any
+    // matcher can claim it.
+    if ctx.word.value == "null" {
+        ctx.reference(MatchTypeId::Null);
+        return response(ctx, path, env);
+    }
+    for matcher in engine.matchers(declarations_only) {
+        (matcher.run)(&mut ctx, env);
+        if ctx.match_type != MatchTypeId::Unknown {
+            return response(ctx, path, env);
+        }
+    }
+    None
+}
+
+/// `response` — `matchingEngine.ts:169-209`.
+///
+/// The word normalization that everything downstream depends on: an identifier
+/// is keyed by the name this produces, and `originalWord`/`originalPrefix`/
+/// `originalSuffix` are what rename uses to put the decoration back.
+fn response(ctx: Ctx<'_>, path: &Path, env: &Env<'_>) -> Option<MatchResult> {
+    if ctx.match_type == MatchTypeId::Skip {
+        return None;
+    }
+    let mut word = ctx.word;
+    let mut original_word: Option<String> = None;
+    let mut original_prefix: Option<String> = None;
+    let mut original_suffix: Option<String> = None;
+    let mut cert = false;
+
+    match ctx.match_type {
+        MatchTypeId::Component if !word.value.contains(':') => {
+            original_word = Some(word.value.clone());
+            word.value = format!("{}:{}", ctx.file.name, word.value);
+        }
+        MatchTypeId::Dbcolumn if !word.value.contains(':') => {
+            // A column only exists inside its table's (or row's) block; with
+            // no such block the match is dropped entirely.
+            let required = if ctx.file.kind() == Some(FileKind::DbTable) {
+                MatchTypeId::Dbtable
+            } else {
+                MatchTypeId::Dbrow
+            };
+            let identifier = env
+                .active
+                .block_scope_identifier(ctx.line_num, env.identifiers)?;
+            if identifier.match_id != required {
+                return None;
+            }
+            let table = if ctx.file.kind() == Some(FileKind::DbRow) {
+                identifier.extra.table.clone().unwrap_or_default()
+            } else {
+                identifier.name.clone()
+            };
+            original_word = Some(word.value.clone());
+            word.value = format!("{table}:{}", word.value);
+        }
+        MatchTypeId::Obj if word.value.starts_with("cert_") => {
+            original_word = Some(word.value.clone());
+            word.value = word.value["cert_".len()..].to_string();
+            word.start += "cert_".len() as u32;
+            original_prefix = Some("cert_".to_string());
+            cert = true;
+        }
+        MatchTypeId::Category if word.value.starts_with('_') => {
+            original_word = Some(word.value.clone());
+            word.value = word.value[1..].to_string();
+            word.start += 1;
+            original_prefix = Some("_".to_string());
+        }
+        MatchTypeId::Model => {
+            if let Some((base, suffix)) = split_loc_model_reference(&word.value, env.project) {
+                original_suffix = Some(suffix);
+                original_word = Some(word.value.clone());
+                word.value = base;
+            }
+        }
+        _ => {}
+    }
+
+    let value = word.value.clone();
+    Some(MatchResult {
+        word: value,
+        context: MatchContext {
+            uri: path.to_path_buf(),
+            file: ctx.file.clone(),
+            line: LineInfo {
+                text: ctx.line_text.to_string(),
+                number: ctx.line_num,
+            },
+            word,
+            match_type: ctx.match_type,
+            declaration: ctx.declaration,
+            cert,
+            pack_id: ctx.pack_id,
+            extra: ctx.extra,
+            original_word,
+            original_prefix,
+            original_suffix,
+        },
+    })
+}
+
+/// `MODEL_SUFFIXES` — `modelUtils.ts:3`.
+const MODEL_SUFFIXES: &str = "abcdefghijklmnopqrstuvwxyz0123456789";
+
+/// `splitLocModelReference` — `modelUtils.ts:6-13`.
+///
+/// Locs name their models by shape: `bank_booth_a.ob2`, `bank_booth_b.ob2`.
+/// A reference to any one of them is normalized to the shared base name, but
+/// only when some shape file really exists — otherwise `willow_1` would lose
+/// its `_1` and stop resolving.
+pub fn split_loc_model_reference(name: &str, project: &ProjectFiles) -> Option<(String, String)> {
+    let last_underscore = name.rfind('_')?;
+    if last_underscore == 0 {
+        return None;
+    }
+    let suffix = &name[last_underscore + 1..];
+    let base = &name[..last_underscore];
+    let is_shape_suffix = suffix.len() == 1
+        && suffix
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+    if !is_shape_suffix || !has_shape_file(base, project) {
+        return None;
+    }
+    Some((base.to_string(), format!("_{suffix}")))
+}
+
+/// `hasShapeFile` — `modelUtils.ts:19-24`.
+fn has_shape_file(base: &str, project: &ProjectFiles) -> bool {
+    MODEL_SUFFIXES
+        .chars()
+        .any(|suffix| project.exists(&format!("{base}_{suffix}.ob2")))
+}
+
+/// `setConstantTypes` — `matchingEngine.ts:211-227`.
+///
+/// A constant has no declared type; its type is inferred from whatever follows
+/// it on its declaration line — `^max_hp = 99` is an int, `^greeting = hello`
+/// falls back to a string.
+fn set_constant_types(results: &[MatchResult], identifiers: &mut IdentifierCache) {
+    match results.first() {
+        Some(first) if first.context.file.kind() == Some(FileKind::Constant) => {}
+        _ => return,
+    }
+    for (index, result) in results.iter().enumerate() {
+        if result.context.match_type != MatchTypeId::Constant {
+            continue;
+        }
+        if identifiers
+            .get(&result.word, MatchTypeId::Constant)
+            .is_none()
+        {
+            continue;
+        }
+        let mut comparison = Type::String;
+        if let Some(next) = results.get(index + 1) {
+            if next.context.line.number == result.context.line.number {
+                comparison = match_type(next.context.match_type)
+                    .comparison_type
+                    .unwrap_or(Type::String);
+            }
+        }
+        if comparison == Type::None {
+            comparison = Type::String;
+        }
+        if let Some(constant) = identifiers.get_mut(&result.word, MatchTypeId::Constant) {
+            constant.comparison_types = vec![comparison];
+            constant.value = Some(format!("Type: {comparison}"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -658,6 +658,70 @@ pub fn parse_line(
     out
 }
 
+/// `parseLineWithStateSnapshot` — `lineParser.ts:250-268`.
+///
+/// Tokenize one line from a *borrowed* start state, without advancing it. The
+/// reference reads that start state out of its own `endStateByLine` cache;
+/// here the caller supplies it (`states[line_num - 1]` from [`parse_file`], or
+/// [`ParserState::new`] for line 0), which is what makes this a snapshot: the
+/// caller's state is untouched.
+///
+/// Used for transient parses — completion and signature help re-tokenize the
+/// line the cursor is on, which may not be the line the caches were built from.
+pub fn parse_line_with_state_snapshot(
+    line: &str,
+    line_num: u32,
+    mode: Mode,
+    start_state: &ParserState,
+    exceptions: &ExceptionTrie,
+) -> Vec<Word> {
+    let mut state = start_state.clone();
+    parse_line(line, line_num, mode, &mut state, exceptions).words
+}
+
+/// `CallStateSnapshot` — `lineParser.ts:270-275`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CallState {
+    pub call_name: Option<String>,
+    pub call_name_index: Option<u32>,
+    pub param_index: Option<u32>,
+    pub paren_depth: u32,
+}
+
+/// `getCallStateAtPosition` — `lineParser.ts:277-305`.
+///
+/// Tokenizes the line *up to* `character` and reports the call the cursor is
+/// inside. This is how signature help works when the cursor is somewhere that
+/// produces no word at all — inside a string, or on the whitespace after a
+/// comma.
+///
+/// The reference returns `undefined` when it has no cached start state; here
+/// the start state is an argument, so the answer is always defined. `character`
+/// is a byte offset and is clamped to the line, and rounded *down* to a
+/// character boundary (the reference slices UTF-16 units and cannot split a
+/// character either).
+pub fn get_call_state_at_position(
+    line: &str,
+    line_num: u32,
+    character: u32,
+    mode: Mode,
+    start_state: &ParserState,
+    exceptions: &ExceptionTrie,
+) -> CallState {
+    let mut clamped = (character as usize).min(line.len());
+    while clamped > 0 && !line.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
+    let mut state = start_state.clone();
+    parse_line(&line[..clamped], line_num, mode, &mut state, exceptions);
+    CallState {
+        call_name: state.call_stack.last().map(|(name, _)| name.clone()),
+        call_name_index: state.call_stack.last().map(|(_, index)| *index),
+        param_index: state.param_index_stack.last().copied(),
+        paren_depth: state.paren_depth,
+    }
+}
+
 /// Tokenize a whole file, returning per-line tokens and per-line end-states.
 ///
 /// The end-states are what makes the incremental re-parse of
