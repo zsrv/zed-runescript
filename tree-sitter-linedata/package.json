@@ -1,0 +1,6 @@
+{
+  "name": "tree-sitter-linedata",
+  "version": "0.1.0",
+  "description": "Flat tokenizer grammar for LostCity line-oriented data files",
+  "license": "MIT"
+}

@@ -1,0 +1,86 @@
+==================
+jm2 section header
+==================
+
+==== LOC ====
+
+---
+
+(source_file
+  (divider)
+  (word)
+  (divider))
+
+==================
+jm2 data line
+==================
+
+3 44 22: loc=1
+
+---
+
+(source_file
+  (number)
+  (number)
+  (number)
+  (word)
+  (number))
+
+==================
+bare number line
+==================
+
+10023
+
+---
+
+(source_file
+  (number))
+
+==================
+opt size line
+==================
+
+2x2
+
+---
+
+(source_file
+  (size))
+
+==================
+opt csv line
+==================
+
+1,2,3,4,row
+
+---
+
+(source_file
+  (number)
+  (number)
+  (number)
+  (number)
+  (word))
+
+==================
+line comment
+==================
+
+// comment
+
+---
+
+(source_file
+  (comment))
+
+==================
+word starting with digits
+==================
+
+123abc
+
+---
+
+(source_file
+  (word))
