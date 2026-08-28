@@ -11,6 +11,7 @@ pub mod filetype;
 pub mod gating;
 pub mod grammars;
 pub mod matching;
+pub mod scan;
 pub mod text;
 pub mod tokenizer;
 pub mod types;

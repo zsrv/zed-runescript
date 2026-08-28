@@ -31,7 +31,7 @@ pub struct Item<'a> {
     pub identifier: Option<&'a Identifier>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct ActiveFileCache {
     file: Option<PathBuf>,
     /// `fileMatches` — `activeFileCache.ts:27`, per line, sorted by column.
@@ -90,6 +90,22 @@ impl ActiveFileCache {
         self.code_blocks.clear();
         self.switch_stmts.clear();
         self.new_codeblock_flag = None;
+    }
+
+    /// `snapshot` — `activeFileCache.ts:264-289`.
+    ///
+    /// The reference copies every container by hand because its cache is a set
+    /// of module-level `let`s; here the cache *is* the state, so a snapshot is
+    /// a clone of it. `rebuildFile` takes one before matching a file that is
+    /// not the active one (`manager.ts:123`), because [`ActiveFileCache::init`]
+    /// would otherwise leave the cache holding the wrong file.
+    pub fn snapshot(&self) -> ActiveFileCache {
+        self.clone()
+    }
+
+    /// `restore` — `activeFileCache.ts:291-313`.
+    pub fn restore(&mut self, snapshot: ActiveFileCache) {
+        *self = snapshot;
     }
 
     /// `getActiveCacheFile` — `activeFileCache.ts:197-199`.

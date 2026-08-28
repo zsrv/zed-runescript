@@ -177,7 +177,11 @@ pub struct ReferenceSite<'a> {
 }
 
 /// `identifierCache` + `fileToIdentifierMap` — `identifierCache.ts:14-20`.
-#[derive(Debug, Default)]
+///
+/// `PartialEq` is what the workspace scan's equivalence test compares: an
+/// incremental rebuild must leave this cache exactly as a from-scratch scan
+/// would, down to the file map.
+#[derive(Debug, Default, PartialEq)]
 pub struct IdentifierCache {
     map: HashMap<IdentifierKey, Identifier>,
     files: HashMap<PathBuf, FileIdentifiers>,

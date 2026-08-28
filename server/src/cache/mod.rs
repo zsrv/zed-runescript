@@ -15,7 +15,7 @@ pub use identifiers::{
 };
 pub use ids::IdCache;
 pub use line_reference::{find_match_in_range, DataRange, LineReferenceCache};
-pub use project_files::ProjectFiles;
+pub use project_files::{ProjectFiles, EXCLUDED_DIRS};
 
 use std::collections::BTreeSet;
 use std::path::Path;

@@ -286,11 +286,19 @@ impl Client {
     /// Pop the first buffered server→client message whose `method` matches,
     /// waiting up to `timeout` for one to arrive.
     pub fn wait_for_notification(&mut self, method: &str, timeout: Duration) -> Option<Value> {
-        if let Some(pos) = self
-            .buffered
-            .iter()
-            .position(|m| m.get("method").and_then(Value::as_str) == Some(method))
-        {
+        self.wait_for(timeout, |msg| {
+            msg.get("method").and_then(Value::as_str) == Some(method)
+        })
+    }
+
+    /// Wait for a server→client message satisfying `want`, buffering (and
+    /// answering) everything else.
+    pub fn wait_for(
+        &mut self,
+        timeout: Duration,
+        want: impl Fn(&Value) -> bool,
+    ) -> Option<Value> {
+        if let Some(pos) = self.buffered.iter().position(&want) {
             return self.buffered.remove(pos);
         }
         let deadline = std::time::Instant::now() + timeout;
@@ -301,7 +309,8 @@ impl Client {
             }
             match self.incoming.recv_timeout(remaining) {
                 Ok(msg) => {
-                    if msg.get("method").and_then(Value::as_str) == Some(method) {
+                    self.answer_if_request(&msg);
+                    if want(&msg) {
                         return Some(msg);
                     }
                     self.buffered.push_back(msg);
@@ -310,6 +319,23 @@ impl Client {
                 Err(RecvTimeoutError::Disconnected) => return None,
             }
         }
+    }
+
+    /// Reply `null` to a server→client **request** (one with both an `id` and
+    /// a `method`), the way a real client does.
+    ///
+    /// Without this the server's `client/registerCapability` never resolves
+    /// and `initialized` blocks forever. The message is still buffered, so a
+    /// test can assert on what was registered.
+    fn answer_if_request(&mut self, msg: &Value) {
+        let (Some(id), Some(_)) = (msg.get("id"), msg.get("method")) else {
+            return;
+        };
+        if msg.get("result").is_some() || msg.get("error").is_some() {
+            return; // a response, not a request
+        }
+        let id = id.clone();
+        self.send(json!({ "jsonrpc": "2.0", "id": id, "result": null }));
     }
 
     /// All server→client messages received but not consumed by a request.
@@ -383,6 +409,7 @@ impl Client {
                     if matches_id(&msg, id) {
                         return msg;
                     }
+                    self.answer_if_request(&msg);
                     self.buffered.push_back(msg);
                 }
                 Err(RecvTimeoutError::Timeout) => panic!(

@@ -7,17 +7,20 @@
 //! `OneOf::Left(false)` as unsupported, so an unsupported capability is simply
 //! omitted.
 
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tokio::sync::RwLock;
+use tokio::task::JoinHandle;
 use tower_lsp::jsonrpc::Result;
 use tower_lsp::lsp_types::*;
 use tower_lsp::{Client, LanguageServer};
 
 use crate::config::Settings;
 use crate::filetype::FileKind;
-use crate::text::DocumentStore;
+use crate::scan::{self, World, DEBOUNCE_MS};
 use crate::{SERVER_NAME, SERVER_VERSION};
 
 /// Completion trigger characters: the union of the reference's runescript
@@ -37,33 +40,109 @@ pub const SIGNATURE_RETRIGGERS: &[&str] = &[","];
 /// references to them (design spec, `willRenameFiles`).
 pub const WILL_RENAME_GLOB: &str = "**/*.{if,synth,mid,ob2}";
 
+/// The id the watched-file registration is filed under, so it can be
+/// unregistered if the workspace folders ever change.
+pub const WATCHED_FILES_REGISTRATION: &str = "runescript-watched-files";
+
 /// Shared server state.
+///
+/// Everything the language features read lives in one [`World`] behind a
+/// single `RwLock`: the caches are mutually dependent (an identifier's
+/// completion entry, its pack id and its references are written together), so
+/// separate locks could only ever be taken in lockstep anyway.
 pub struct Backend {
     pub client: Client,
-    pub documents: Arc<RwLock<DocumentStore>>,
-    pub settings: Arc<RwLock<Settings>>,
-    pub workspace_roots: Arc<RwLock<Vec<PathBuf>>>,
+    pub world: Arc<RwLock<World>>,
+    /// The in-flight debounced rebuild of each edited document
+    /// (`eventHandlers.ts:87` — `clearTimeout(pendingTimer)`).
+    debounced: Arc<Mutex<HashMap<Url, JoinHandle<()>>>>,
 }
 
 impl Backend {
     pub fn new(client: Client) -> Backend {
         Backend {
             client,
-            documents: Arc::new(RwLock::new(DocumentStore::new())),
-            settings: Arc::new(RwLock::new(Settings::default())),
-            workspace_roots: Arc::new(RwLock::new(Vec::new())),
+            world: Arc::new(RwLock::new(World::new())),
+            debounced: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
     /// The settings currently in force.
     pub async fn settings(&self) -> Settings {
-        *self.settings.read().await
+        self.world.read().await.settings
     }
 
     /// The first workspace root, if the client gave us one.
     pub async fn primary_root(&self) -> Option<PathBuf> {
-        self.workspace_roots.read().await.first().cloned()
+        self.world.read().await.primary_root().map(Path::to_path_buf)
     }
+
+    /// Scan every workspace root, off the async executor.
+    ///
+    /// The scan is CPU- and IO-bound and holds the world's write lock for its
+    /// whole duration, so it runs on a blocking thread; `initialized` awaits it
+    /// so that the first log line the client sees is an accurate one.
+    async fn scan_workspace(&self) -> scan::ScanStats {
+        let world = Arc::clone(&self.world);
+        let roots = world.read().await.roots.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut guard = world.blocking_write();
+            // One pass over every folder: a per-folder scan would clear what
+            // the previous folder indexed. A client with no workspace folder
+            // still gets a usable server; there is simply nothing to index.
+            scan::full_scan_roots(&roots, &mut guard)
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    /// Rebuild one file under the world's write lock.
+    async fn rebuild(&self, path: PathBuf) {
+        let world = Arc::clone(&self.world);
+        let _ = tokio::task::spawn_blocking(move || {
+            scan::rebuild_file(&path, &mut world.blocking_write());
+        })
+        .await;
+    }
+}
+
+/// The `didChangeWatchedFiles` registration — V§2.5 loose ends, Z§B.
+///
+/// Zed supports this method and does the watching itself, so the globs are
+/// plain relative strings, which it applies per worktree.
+///
+/// Two watchers, because they watch for different reasons: every file type the
+/// extension knows (`allFileTypes`, `eventHandlers.ts:26-27`) and `.git/HEAD`,
+/// whose change means a branch switch and therefore a full rescan
+/// (`eventHandlers.ts:28-29, 206-209`).
+pub fn watched_files_registration() -> Registration {
+    let suffixes = scan::all_file_types().join(",");
+    let watchers = vec![
+        FileSystemWatcher {
+            glob_pattern: GlobPattern::String(format!("**/*.{{{suffixes}}}")),
+            kind: None,
+        },
+        FileSystemWatcher {
+            glob_pattern: GlobPattern::String("**/.git/HEAD".to_string()),
+            kind: None,
+        },
+    ];
+    Registration {
+        id: WATCHED_FILES_REGISTRATION.to_string(),
+        method: "workspace/didChangeWatchedFiles".to_string(),
+        register_options: serde_json::to_value(DidChangeWatchedFilesRegistrationOptions {
+            watchers,
+        })
+        .ok(),
+    }
+}
+
+/// `onGitBranchChange` — `eventHandlers.ts:206-209`: any `.git/HEAD` write is
+/// a branch switch, and the whole cache is rebuilt.
+fn is_git_head(path: &Path) -> bool {
+    let mut parts = path.components().rev();
+    parts.next().is_some_and(|last| last.as_os_str() == "HEAD")
+        && parts.next().is_some_and(|dir| dir.as_os_str() == ".git")
 }
 
 /// Everything this server tells the client it can do.
@@ -144,9 +223,11 @@ fn workspace_roots(params: &InitializeParams) -> Vec<PathBuf> {
 #[tower_lsp::async_trait]
 impl LanguageServer for Backend {
     async fn initialize(&self, params: InitializeParams) -> Result<InitializeResult> {
-        *self.settings.write().await =
-            Settings::from_value(params.initialization_options.as_ref());
-        *self.workspace_roots.write().await = workspace_roots(&params);
+        {
+            let mut world = self.world.write().await;
+            world.settings = Settings::from_value(params.initialization_options.as_ref());
+            world.roots = workspace_roots(&params);
+        }
 
         Ok(InitializeResult {
             capabilities: server_capabilities(),
@@ -164,6 +245,32 @@ impl LanguageServer for Backend {
                 format!("{SERVER_NAME} {SERVER_VERSION} initialized"),
             )
             .await;
+
+        // Zed registers the watchers and watches on our behalf (Z§B).
+        if let Err(error) = self
+            .client
+            .register_capability(vec![watched_files_registration()])
+            .await
+        {
+            self.client
+                .log_message(
+                    MessageType::WARNING,
+                    format!("client refused the file watchers ({error}); \
+                             external edits will not be picked up"),
+                )
+                .await;
+        }
+
+        let stats = self.scan_workspace().await;
+        self.client
+            .log_message(
+                MessageType::INFO,
+                format!(
+                    "workspace scan complete: {} files, {} identifiers",
+                    stats.files, stats.identifiers
+                ),
+            )
+            .await;
     }
 
     async fn shutdown(&self) -> Result<()> {
@@ -172,9 +279,10 @@ impl LanguageServer for Backend {
 
     async fn did_open(&self, params: DidOpenTextDocumentParams) {
         let doc = params.text_document;
-        self.documents
+        self.world
             .write()
             .await
+            .docs
             .open(doc.uri.clone(), doc.text, doc.version);
 
         if kind_of(&doc.uri, &doc.language_id).is_none() {
@@ -184,6 +292,14 @@ impl LanguageServer for Backend {
                     format!("ignoring unrecognised document kind: {}", doc.uri),
                 )
                 .await;
+            return;
+        }
+
+        // `onActiveDocumentChange` — `eventHandlers.ts:158-159`: the opened
+        // file is rebuilt from its buffer, which also makes it the file the
+        // active-file cache holds.
+        if let Ok(path) = doc.uri.to_file_path() {
+            self.rebuild(path).await;
         }
     }
 
@@ -192,18 +308,111 @@ impl LanguageServer for Backend {
         let Some(change) = params.content_changes.into_iter().next_back() else {
             return;
         };
-        self.documents.write().await.change(
-            &params.text_document.uri,
-            change.text,
-            params.text_document.version,
-        );
+        let uri = params.text_document.uri;
+        self.world
+            .write()
+            .await
+            .docs
+            .change(&uri, change.text, params.text_document.version);
+
+        let Ok(path) = uri.to_file_path() else {
+            return;
+        };
+
+        // `onActiveFileTextChange` — `eventHandlers.ts:87-108`: rebuild 150ms
+        // after the last keystroke, and let a newer edit supersede this one.
+        let world = Arc::clone(&self.world);
+        let task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(DEBOUNCE_MS)).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                scan::rebuild_file(&path, &mut world.blocking_write());
+            })
+            .await;
+        });
+        let superseded = self
+            .debounced
+            .lock()
+            .ok()
+            .and_then(|mut pending| pending.insert(uri, task));
+        if let Some(superseded) = superseded {
+            superseded.abort();
+        }
     }
 
     async fn did_close(&self, params: DidCloseTextDocumentParams) {
-        self.documents
-            .write()
-            .await
-            .close(&params.text_document.uri);
+        let uri = params.text_document.uri;
+        if let Some(task) = self
+            .debounced
+            .lock()
+            .ok()
+            .and_then(|mut pending| pending.remove(&uri))
+        {
+            task.abort();
+        }
+        self.world.write().await.docs.close(&uri);
+
+        // The buffer is gone; whatever is on disk is now the truth.
+        if let Ok(path) = uri.to_file_path() {
+            if path.exists() {
+                self.rebuild(path).await;
+            }
+        }
+    }
+
+    /// `fileWatcher.onDidChange/Create/Delete` and the git-branch watcher —
+    /// `eventHandlers.ts:29-32, 162-209`.
+    async fn did_change_watched_files(&self, params: DidChangeWatchedFilesParams) {
+        let paths: Vec<(FileChangeType, PathBuf)> = params
+            .changes
+            .into_iter()
+            .filter_map(|event| event.uri.to_file_path().ok().map(|path| (event.typ, path)))
+            .collect();
+
+        // A branch switch invalidates everything, so it wins over any other
+        // event in the same batch.
+        if paths.iter().any(|(_, path)| is_git_head(path)) {
+            let stats = self.scan_workspace().await;
+            self.client
+                .log_message(
+                    MessageType::INFO,
+                    format!(
+                        "git branch changed; rescanned {} files, {} identifiers",
+                        stats.files, stats.identifiers
+                    ),
+                )
+                .await;
+            return;
+        }
+
+        let world = Arc::clone(&self.world);
+        let open: Vec<PathBuf> = {
+            let guard = world.read().await;
+            guard
+                .docs
+                .iter()
+                .filter_map(|(uri, _)| uri.to_file_path().ok())
+                .collect()
+        };
+        let _ = tokio::task::spawn_blocking(move || {
+            let mut guard = world.blocking_write();
+            for (change, path) in paths {
+                match change {
+                    FileChangeType::DELETED => {
+                        scan::delete_file(&path, &mut guard);
+                    }
+                    FileChangeType::CREATED => {
+                        scan::create_file(&path, &mut guard);
+                    }
+                    // `:181` — an open document's edits arrive through
+                    // `didChange`, which owns its debounced rebuild.
+                    _ if open.contains(&path) => {}
+                    _ => {
+                        scan::rebuild_file(&path, &mut guard);
+                    }
+                }
+            }
+        })
+        .await;
     }
 }
 
@@ -306,6 +515,46 @@ mod tests {
 
         let uri = Url::parse("file:///w/README.md").unwrap();
         assert_eq!(kind_of(&uri, "markdown"), None);
+    }
+
+    #[test]
+    fn watched_files_registration_covers_every_suffix_and_git_head() {
+        let registration = watched_files_registration();
+        assert_eq!(
+            registration.method, "workspace/didChangeWatchedFiles",
+            "the registration must name the notification Zed watches for us (Z§B)"
+        );
+        let options: DidChangeWatchedFilesRegistrationOptions =
+            serde_json::from_value(registration.register_options.expect("register options"))
+                .expect("registration options round-trip");
+
+        let globs: Vec<String> = options
+            .watchers
+            .iter()
+            .map(|watcher| match &watcher.glob_pattern {
+                GlobPattern::String(glob) => glob.clone(),
+                other => panic!("Zed applies plain string globs per worktree: {other:?}"),
+            })
+            .collect();
+        assert_eq!(globs.len(), 2, "{globs:?}");
+
+        let files = &globs[0];
+        for suffix in crate::scan::all_file_types() {
+            assert!(
+                files.contains(&format!("{suffix},")) || files.contains(&format!("{suffix}}}")),
+                "{suffix} missing from {files}"
+            );
+        }
+        assert!(files.starts_with("**/*.{"), "{files}");
+        assert_eq!(globs[1], "**/.git/HEAD");
+    }
+
+    #[test]
+    fn git_head_is_recognised_wherever_it_sits() {
+        assert!(is_git_head(Path::new("/w/project/.git/HEAD")));
+        assert!(is_git_head(Path::new("/w/project/nested/.git/HEAD")));
+        assert!(!is_git_head(Path::new("/w/project/.git/index")));
+        assert!(!is_git_head(Path::new("/w/project/HEAD")));
     }
 
     #[test]

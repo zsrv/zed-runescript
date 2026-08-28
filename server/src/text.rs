@@ -10,6 +10,8 @@ use std::collections::HashMap;
 
 use tower_lsp::lsp_types::{Position, Range, Url};
 
+use crate::tokenizer::ParserState;
+
 /// A single open text document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Document {
@@ -59,9 +61,20 @@ pub fn split_lines(text: &str) -> Vec<String> {
 }
 
 /// The set of documents the client currently has open.
+///
+/// Alongside the text, the store keeps the tokenizer's **per-line end-states**
+/// for each open document — the `states` half of
+/// [`crate::tokenizer::parse_file`], which the reference keeps in its parser's
+/// `endStateByLine` map (`lineParser.ts`). They are written by the rebuild
+/// pipeline ([`crate::scan::rebuild_file`]) and read by any feature that has
+/// to re-tokenize a single line from the right start state — completion and
+/// signature help (Task 9), and the diagnostics that follow an edit (Task 8).
+/// They live here rather than in the caches because their lifetime is exactly
+/// a document's: an edit invalidates them, a close discards them.
 #[derive(Debug, Default)]
 pub struct DocumentStore {
     docs: HashMap<Url, Document>,
+    states: HashMap<Url, Vec<ParserState>>,
 }
 
 impl DocumentStore {
@@ -71,11 +84,15 @@ impl DocumentStore {
 
     /// `textDocument/didOpen`.
     pub fn open(&mut self, uri: Url, text: String, version: i32) {
+        self.states.remove(&uri);
         self.docs.insert(uri, Document::new(text, version));
     }
 
     /// `textDocument/didChange` with full-document sync.
     pub fn change(&mut self, uri: &Url, text: String, version: i32) {
+        // The cached end-states describe the *old* text; the rebuild that
+        // follows this edit replaces them.
+        self.states.remove(uri);
         match self.docs.get_mut(uri) {
             Some(doc) => {
                 doc.lines = split_lines(&text);
@@ -94,6 +111,35 @@ impl DocumentStore {
     /// `textDocument/didClose`.
     pub fn close(&mut self, uri: &Url) {
         self.docs.remove(uri);
+        self.states.remove(uri);
+    }
+
+    /// Record the tokenizer end-state of every line of an open document.
+    ///
+    /// A no-op for a document that is not open: nothing else would ever
+    /// invalidate the entry.
+    pub fn set_parser_states(&mut self, uri: &Url, states: Vec<ParserState>) {
+        if self.docs.contains_key(uri) {
+            self.states.insert(uri.clone(), states);
+        }
+    }
+
+    /// The end-state of every line, if the document has been parsed since its
+    /// last edit.
+    pub fn parser_states(&self, uri: &Url) -> Option<&[ParserState]> {
+        self.states.get(uri).map(Vec::as_slice)
+    }
+
+    /// The tokenizer state a line *starts* from: the previous line's
+    /// end-state, or the default for line 0 and for an unparsed document.
+    pub fn state_before(&self, uri: &Url, line: u32) -> ParserState {
+        if line == 0 {
+            return ParserState::new();
+        }
+        self.parser_states(uri)
+            .and_then(|states| states.get(line as usize - 1))
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// A snapshot of the document, if it is open.
@@ -310,6 +356,38 @@ mod tests {
         store.close(&u);
         assert!(store.get(&u).is_none());
         assert!(store.is_empty());
+    }
+
+    #[test]
+    fn parser_states_live_exactly_as_long_as_the_document_text() {
+        let u = url("file:///w/engine.rs2");
+        let mut store = DocumentStore::new();
+
+        // A document that is not open cannot have states.
+        store.set_parser_states(&u, vec![ParserState::new()]);
+        assert!(store.parser_states(&u).is_none());
+
+        store.open(u.clone(), "[proc,foo]\n".into(), 1);
+        let mut deep = ParserState::new();
+        deep.brace_depth = 2;
+        store.set_parser_states(&u, vec![ParserState::new(), deep.clone()]);
+        assert_eq!(store.parser_states(&u).map(<[_]>::len), Some(2));
+
+        // A line starts from the previous line's end-state; line 0 from the
+        // default.
+        assert_eq!(store.state_before(&u, 0), ParserState::new());
+        assert_eq!(store.state_before(&u, 2), deep);
+        // Out of range, and unparsed documents, fall back to the default.
+        assert_eq!(store.state_before(&u, 99), ParserState::new());
+
+        // An edit invalidates them; the rebuild that follows writes new ones.
+        store.change(&u, "[proc,bar]\n".into(), 2);
+        assert!(store.parser_states(&u).is_none());
+        assert_eq!(store.state_before(&u, 1), ParserState::new());
+
+        store.set_parser_states(&u, vec![deep.clone()]);
+        store.close(&u);
+        assert!(store.parser_states(&u).is_none());
     }
 
     fn pos(line: u32, character: u32) -> Position {

@@ -61,6 +61,13 @@ impl ProjectFiles {
     /// individual directories are skipped, matching `findFiles`' silence.
     pub fn rebuild(&mut self, root: &Path, exceptions: &mut ExceptionTrie) {
         self.files.clear();
+        self.add_tree(root, exceptions);
+    }
+
+    /// [`ProjectFiles::rebuild`] without the clear, so a multi-root workspace
+    /// can accumulate every folder's files into one set — which is what
+    /// `workspace.findFiles` does across workspace folders.
+    pub fn add_tree(&mut self, root: &Path, exceptions: &mut ExceptionTrie) {
         let monitored = monitored_suffixes();
         let exception_types = exception_word_suffixes();
         let mut stack = vec![root.to_path_buf()];

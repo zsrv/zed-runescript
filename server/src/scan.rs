@@ -1,0 +1,501 @@
+//! Workspace scan and incremental rebuild — `src/core/manager.ts`.
+//!
+//! Three entry points, and one piece of shared state:
+//!
+//! * [`World`] — everything the server knows: the open documents, the caches,
+//!   the project-file set, the word-exception trie and the settings. The
+//!   reference keeps each as a module-level singleton; a server has to hand
+//!   one `&mut` around instead.
+//! * [`full_scan`] — `rebuildAllFiles` (`manager.ts:74-111`) with the
+//!   project-files rebuild that `processAllFiles` (`:46-59`) runs in front of
+//!   it.
+//! * [`rebuild_file`] — `rebuildFile` (`manager.ts:119-139`).
+//! * [`delete_file`] — `onDeleteFile` (`eventHandlers.ts:162-169`).
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use tower_lsp::lsp_types::Url;
+
+use crate::cache::{Caches, FileIdentifiers, IdentifierKey, ProjectFiles, EXCLUDED_DIRS};
+use crate::config::Settings;
+use crate::filetype::FileKind;
+use crate::gating::advanced_features_enabled_for_type;
+use crate::matching::{match_file, FileMatch, MatchResult};
+use crate::text::{split_lines, DocumentStore};
+use crate::tokenizer::{find_file_exception_words, parse_file, ExceptionTrie, Mode, Trie};
+use crate::types::all_match_types;
+
+/// `debounceTimeMs` — `eventHandlers.ts:23`.
+pub const DEBOUNCE_MS: u64 = 150;
+
+// ---------------------------------------------------------------------------
+// File-type sets
+// ---------------------------------------------------------------------------
+
+/// `monitoredFileTypes` — `manager.ts:209-218`: `pack` plus the file types of
+/// every match type that is **not** `referenceOnly`.
+///
+/// This is what the scan walks and what `isValidFile` (`fileUtils.ts:10-13`)
+/// tests, and it is a *different* set from the one
+/// [`crate::cache::project_files::monitored_suffixes`] walks
+/// (`projectFilesCache.ts:14`) — that one adds `ob2` and drops everything a
+/// `fileNamePostProcessor` does not name. Both are kept, each sourced from its
+/// own table.
+pub fn monitored_file_types() -> Vec<&'static str> {
+    file_types(false)
+}
+
+/// `allFileTypes` — `manager.ts:223-232`: `pack` plus *every* match type's file
+/// types. Used for the file-watcher glob only (`eventHandlers.ts:26`).
+pub fn all_file_types() -> Vec<&'static str> {
+    file_types(true)
+}
+
+fn file_types(include_reference_only: bool) -> Vec<&'static str> {
+    let mut types: BTreeSet<&'static str> = BTreeSet::new();
+    types.insert("pack");
+    for match_type in all_match_types() {
+        if !include_reference_only && match_type.reference_only {
+            continue;
+        }
+        types.extend(match_type.file_types.iter().copied());
+    }
+    // Every match type that can be declared in a script says `fileTypes:
+    // ['rs2']` (`matchType.ts:20-58, 147, 177`). Per the controller's family
+    // ruling — and exactly as [`crate::matching::Engine::for_file`] already
+    // decides — the other four script languages are RuneScript too, so a
+    // `.cs2` file is scanned and watched like a `.rs2` one. The reference
+    // never scans them because it registered no providers for them.
+    if types.contains("rs2") {
+        types.extend(
+            crate::filetype::ALL_FILE_KINDS
+                .iter()
+                .filter(|kind| kind.is_rs2_family())
+                .map(|kind| kind.suffix()),
+        );
+    }
+    types.into_iter().collect()
+}
+
+/// `isValidFile` — `fileUtils.ts:10-13`: the **last** dot segment of the path
+/// is a monitored file type.
+pub fn is_monitored(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::trim)
+        .is_some_and(|ext| monitored_file_types().contains(&ext))
+}
+
+/// Every monitored file under `root`, in a deterministic (sorted) order.
+///
+/// The reference gets this from `workspace.findFiles`, whose order is
+/// unspecified; sorting is what makes a rebuild reproducible, and therefore
+/// what makes [`full_scan`] comparable with an incremental rebuild.
+pub fn workspace_files(root: &Path) -> Vec<PathBuf> {
+    let monitored = monitored_file_types();
+    let mut files = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                // `findFiles` excludes these by configuration
+                // (`projectFilesCache.ts:16`); `.git` is excluded because
+                // `files.exclude` hides it by default and nothing in it is
+                // RuneScript.
+                if !EXCLUDED_DIRS.contains(&name) && name != ".git" {
+                    stack.push(path);
+                }
+                continue;
+            }
+            if path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| monitored.contains(&ext))
+            {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+// ---------------------------------------------------------------------------
+// Observers
+// ---------------------------------------------------------------------------
+
+/// The hooks Task 8 (diagnostics) consumes.
+///
+/// `on_file_matched` is `rebuildFileDiagnostics` (`manager.ts:107, 129`); the
+/// two declaration hooks are the `handleFileUpdate` diff
+/// (`diagnostics.ts:99-116`), which is what lets a new declaration clear the
+/// "unknown identifier" diagnostics its references were carrying, and a
+/// removed one re-raise them.
+pub trait RebuildObserver: Send + Sync {
+    fn on_file_matched(&self, _path: &Path, _matches: &[MatchResult]) {}
+    fn on_declaration_added(&self, _key: &IdentifierKey) {}
+    fn on_declaration_removed(&self, _key: &IdentifierKey) {}
+}
+
+/// The `handleFileUpdate` diff — `diagnostics.ts:102-116`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FileUpdate {
+    pub added: Vec<IdentifierKey>,
+    pub removed: Vec<IdentifierKey>,
+}
+
+impl FileUpdate {
+    /// The declaration keys `after` gained and lost relative to `before`.
+    pub fn diff(before: &FileIdentifiers, after: &FileIdentifiers) -> FileUpdate {
+        FileUpdate {
+            added: after
+                .declarations
+                .difference(&before.declarations)
+                .cloned()
+                .collect(),
+            removed: before
+                .declarations
+                .difference(&after.declarations)
+                .cloned()
+                .collect(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty()
+    }
+}
+
+/// What a full scan did, for the startup log.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScanStats {
+    pub files: usize,
+    pub identifiers: usize,
+}
+
+// ---------------------------------------------------------------------------
+// World
+// ---------------------------------------------------------------------------
+
+/// Everything the server knows about the workspace.
+pub struct World {
+    /// The workspace folders the client gave us.
+    pub roots: Vec<PathBuf>,
+    pub docs: DocumentStore,
+    pub caches: Caches,
+    pub project_files: ProjectFiles,
+    pub exceptions: ExceptionTrie,
+    pub settings: Settings,
+    /// Whether a full scan has completed at least once.
+    pub scanned: bool,
+    /// The diagnostics hook Task 8 installs.
+    pub observer: Option<Arc<dyn RebuildObserver>>,
+}
+
+impl Default for World {
+    fn default() -> World {
+        World {
+            roots: Vec::new(),
+            docs: DocumentStore::new(),
+            caches: Caches::new(),
+            project_files: ProjectFiles::new(),
+            exceptions: Trie::new(),
+            settings: Settings::default(),
+            scanned: false,
+            observer: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for World {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("World")
+            .field("roots", &self.roots)
+            .field("docs", &self.docs.len())
+            .field("project_files", &self.project_files.len())
+            .field("scanned", &self.scanned)
+            .finish_non_exhaustive()
+    }
+}
+
+impl World {
+    pub fn new() -> World {
+        World::default()
+    }
+
+    /// The first workspace root, if the client gave us one.
+    pub fn primary_root(&self) -> Option<&Path> {
+        self.roots.first().map(PathBuf::as_path)
+    }
+
+    /// `:32` of `featureAvailability.ts` — is the file inside a workspace
+    /// folder at all?
+    pub fn in_workspace(&self, path: &Path) -> bool {
+        self.roots.iter().any(|root| path.starts_with(root))
+    }
+
+    /// `isAdvancedFeaturesEnabled` for a path — the gate every feature asks
+    /// first.
+    pub fn features_enabled(&self, path: &Path) -> bool {
+        let file_type = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or_default();
+        advanced_features_enabled_for_type(file_type, &self.project_files, self.in_workspace(path))
+    }
+
+    /// The text of a file: the open buffer if there is one, the file on disk
+    /// otherwise.
+    ///
+    /// **Correction to the reference**, whose `getFileText`
+    /// (`fileUtils.ts:29-31`) always reads from disk: an LSP server's client
+    /// holds unsaved edits that never reach the filesystem, so the buffer must
+    /// win. The reference gets away with it because its rebuild path for an
+    /// edited document is handed the document's text directly.
+    pub fn text_of(&self, path: &Path) -> Option<String> {
+        if let Ok(uri) = Url::from_file_path(path) {
+            if let Some(doc) = self.docs.borrow(&uri) {
+                return Some(doc.text.clone());
+            }
+        }
+        std::fs::read_to_string(path).ok()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The scan
+// ---------------------------------------------------------------------------
+
+/// `processAllFiles` + `rebuildAllFiles` — `manager.ts:46-59, 74-111`.
+///
+/// Pass ordering, and why each pass has to be where it is:
+///
+/// 0. `clearAll` (`:53`, `manager.ts:174-186`) — the caches and the
+///    word-exception trie.
+/// 1. `rebuildProjectFilesCache` (`:54`) — **before any matching**, because
+///    the project-file set is what `splitLocModelReference`
+///    (`modelUtils.ts:19-24`) consults to decide whether a MODEL reference's
+///    `_a` suffix is a shape suffix, and because it is what feeds the
+///    file-name word exceptions the tokenizer needs.
+/// 2. exception words (`:83-85`) — the trie must be complete before a single
+///    line is tokenized, since a word exception changes how a line splits.
+/// 3. declarations only (`:91-97`) — so pass 4 resolves references to scripts
+///    declared in files it has not reached yet.
+/// 4. full matching + diagnostics (`:102-108`).
+pub fn full_scan(root: &Path, world: &mut World) -> ScanStats {
+    full_scan_roots(std::slice::from_ref(&root.to_path_buf()), world)
+}
+
+/// [`full_scan`] over every workspace folder at once.
+///
+/// A per-root `full_scan` would not do: each one starts by clearing the
+/// caches, so the second root would erase the first. `workspace.findFiles`
+/// searches every folder in one pass, and so does this.
+pub fn full_scan_roots(roots: &[PathBuf], world: &mut World) -> ScanStats {
+    let observer = world.observer.clone();
+
+    // 0 — `clearAll`.
+    world.caches.clear();
+    world.exceptions.clear();
+    world.project_files.clear();
+
+    // 1 — the project-file set, and the file-name word exceptions with it.
+    for root in roots {
+        world.project_files.add_tree(root, &mut world.exceptions);
+    }
+
+    let mut files: Vec<PathBuf> = roots.iter().flat_map(|root| workspace_files(root)).collect();
+    files.sort();
+    files.dedup();
+
+    // 2 — word exceptions from every `[header]` line.
+    for path in &files {
+        let Some(text) = world.text_of(path) else {
+            continue;
+        };
+        for word in find_file_exception_words(&text) {
+            world.exceptions.add_exception_word(&word);
+        }
+    }
+
+    // 3 and 4 — declarations, then everything.
+    for declarations_only in [true, false] {
+        for path in &files {
+            let Some(text) = world.text_of(path) else {
+                continue;
+            };
+            let lines = split_lines(&text);
+            let mode = FileKind::from_path(path).map_or(Mode::Config, Mode::for_kind);
+            let (tokens, states) = parse_file(&lines, mode, &world.exceptions);
+            let matches = match_file(
+                FileMatch {
+                    path,
+                    lines: &lines,
+                    tokens: &tokens,
+                    declarations_only,
+                    engine: None,
+                },
+                &mut world.caches,
+                &world.project_files,
+            );
+            if !declarations_only {
+                remember_parser_states(&mut world.docs, path, states);
+                if let Some(observer) = &observer {
+                    observer.on_file_matched(path, &matches);
+                }
+            }
+        }
+    }
+
+    // The reference finishes with `rebuildActiveFile` (`:56`), which re-points
+    // the active-file cache at the editor's file. A server has no editor, so
+    // the scan leaves no stale active-file cache behind instead; `did_open`
+    // and the debounced rebuild fill it.
+    world.caches.active.clear();
+    world.scanned = true;
+
+    ScanStats {
+        files: files.len(),
+        identifiers: world.caches.identifiers.len(),
+    }
+}
+
+/// `rebuildFile` — `manager.ts:119-139`.
+///
+/// Returns `None` for a file this server does not track (`isValidFile`,
+/// `eventHandlers.ts:183`) or cannot read.
+pub fn rebuild_file(path: &Path, world: &mut World) -> Option<FileUpdate> {
+    if !is_monitored(path) {
+        return None;
+    }
+    let text = world.text_of(path)?;
+    let observer = world.observer.clone();
+    let lines = split_lines(&text);
+
+    // `:121-123` — rebuilding a file that is *not* the one the active-file
+    // cache holds destroys that cache, because `matchFile` re-initialises it
+    // for whatever file it is matching (`matchingEngine.ts:87`,
+    // `matching/mod.rs:253`). Snapshot it and put it back.
+    let preserve = world
+        .caches
+        .active
+        .file()
+        .is_some_and(|active| active != path);
+    let snapshot = preserve.then(|| world.caches.active.snapshot());
+
+    // `:125` — taken *before* `clearFile`. The reference gets away with
+    // reading it afterwards because JavaScript hands out a live object that
+    // survives its removal from the map; this clones it instead.
+    let before = world
+        .caches
+        .identifiers
+        .file_identifiers(path)
+        .cloned()
+        .unwrap_or_default();
+
+    // `:126` — `clearFile`: identifier cache + id cache (+ diagnostics, Task 8).
+    world.caches.clear_file(path);
+
+    let mode = FileKind::from_path(path).map_or(Mode::Config, Mode::for_kind);
+    let (tokens, states) = parse_file(&lines, mode, &world.exceptions);
+    let matches = match_file(
+        FileMatch {
+            path,
+            lines: &lines,
+            tokens: &tokens,
+            declarations_only: false,
+            engine: None,
+        },
+        &mut world.caches,
+        &world.project_files,
+    );
+    remember_parser_states(&mut world.docs, path, states);
+
+    let after = world
+        .caches
+        .identifiers
+        .file_identifiers(path)
+        .cloned()
+        .unwrap_or_default();
+    let update = FileUpdate::diff(&before, &after);
+
+    if let Some(observer) = &observer {
+        observer.on_file_matched(path, &matches);
+        for key in &update.added {
+            observer.on_declaration_added(key);
+        }
+        for key in &update.removed {
+            observer.on_declaration_removed(key);
+        }
+    }
+
+    // `:135-137`.
+    if let Some(snapshot) = snapshot {
+        world.caches.active.restore(snapshot);
+    }
+
+    Some(update)
+}
+
+/// `onDeleteFile` — `eventHandlers.ts:162-169`.
+pub fn delete_file(path: &Path, world: &mut World) -> Option<FileUpdate> {
+    world.project_files.remove_path(path);
+    if !is_monitored(path) {
+        return None;
+    }
+    let before = world
+        .caches
+        .identifiers
+        .file_identifiers(path)
+        .cloned()
+        .unwrap_or_default();
+    let update = FileUpdate::diff(&before, &FileIdentifiers::default());
+    world.caches.clear_file(path);
+    if let Some(observer) = &world.observer.clone() {
+        for key in &update.removed {
+            observer.on_declaration_removed(key);
+        }
+    }
+    if world.caches.active.is_for(path) {
+        world.caches.active.clear();
+    }
+    Some(update)
+}
+
+/// `addUris` — `projectFilesCache.ts:35-37`, via `onCreateFile`
+/// (`eventHandlers.ts:171-178`).
+pub fn create_file(path: &Path, world: &mut World) -> Option<FileUpdate> {
+    world.project_files.add_path(path);
+    rebuild_file(path, world)
+}
+
+/// Keep the tokenizer's per-line end-states for **open** documents.
+///
+/// Tasks 8 and 9 need them: they are what lets a single line be re-tokenized
+/// from the right start state (`parse_line_with_state_snapshot`) without
+/// re-parsing the file. Files that are not open are not kept, matching the
+/// reference's `endStateByLine`, which only ever holds the parsed document.
+fn remember_parser_states(
+    docs: &mut DocumentStore,
+    path: &Path,
+    states: Vec<crate::tokenizer::ParserState>,
+) {
+    if let Ok(uri) = Url::from_file_path(path) {
+        if docs.contains(&uri) {
+            docs.set_parser_states(&uri, states);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
