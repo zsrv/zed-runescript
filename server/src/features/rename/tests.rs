@@ -538,11 +538,15 @@ fn renaming_a_model_renames_every_shape_file_and_re_appends_each_suffix() {
 }
 
 /// A COMPONENT is cached under `"{interface}:{component}"`, but every range
-/// the cache stores for it covers the bare name alone — the tokenizer splits
-/// `bank_if:title` in two, so even a script's qualified reference contributes
-/// only the `title` half. `adjustNewName` stripping the new name back to its
-/// bare form (`:193-196`) is therefore exactly right, and the interface prefix
-/// is left to `addComponentInterfacePrefixRename`.
+/// the cache stores for it covers the bare name alone.
+///
+/// Not because of the tokenizer — `bank_if:title` stays a single word. It is
+/// the reference site that is offset past the colon when the identifier is
+/// cached (`identifierFactory.ts:17-19`, `matching/factory.rs:54-62`), so even
+/// a script's qualified reference contributes only its `title` half.
+/// `adjustNewName` stripping the new name back to its bare form (`:193-196`)
+/// is therefore exactly right, and the interface prefix is left to
+/// `addComponentInterfacePrefixRename`.
 #[test]
 fn renaming_a_component_replaces_the_bare_name_everywhere() {
     let fixture = Fixture::build();
@@ -845,4 +849,49 @@ fn a_renames_diagnostics_are_held_until_its_files_come_back() {
     let published = store.published_for(&b);
     assert_eq!(published.len(), 1, "{published:?}");
     assert_eq!(published[0].message, "Unknown proc: a_proc");
+}
+
+// --------------------------------------------------------------------------
+// the debounce window — renameProvider.ts:71-86
+// --------------------------------------------------------------------------
+
+/// `didChange` stores the new text at once but leaves the rebuild 150ms out,
+/// so a rename arriving inside that window reads an active-file cache built
+/// from the *previous* text while the client's position means the *current*
+/// one. The identifier is simply not where the cache says, and the lookup
+/// fails — which is why `getRenameItem` (`:71-74`) retries after a rebuild,
+/// and why `Backend::flush_pending_rebuild` exists.
+#[test]
+fn a_stale_active_file_cache_loses_the_moved_identifier_until_it_is_rebuilt() {
+    let fixture = Fixture::build();
+    let mut world = fixture.scanned("scripts/b.rs2");
+    let uri = fixture.url("scripts/b.rs2");
+    let path = fixture.path("scripts/b.rs2");
+
+    // What `did_change` does, minus the debounced rebuild: a new first line
+    // pushes every match in the file down one.
+    let edited = format!("// a new first line\n{B_RS2}");
+    world.docs.change(&uri, edited.clone(), 2);
+    scan::set_active_document(&path, &mut world);
+
+    let moved = pos_of(&edited, 6, "a_proc");
+    assert_eq!(
+        prepare_rename(&world, &uri, moved),
+        Err("Cannot rename".to_string()),
+        "the cache still describes the pre-edit text"
+    );
+
+    // Flushing the rebuild — what the handler does before answering — is what
+    // makes the same request work.
+    scan::rebuild_file(&path, &mut world);
+    let response = prepare_rename(&world, &uri, moved).expect("the rebuilt cache finds it");
+    let line = edited.lines().nth(6).expect("line");
+    let start = line.find("a_proc").expect("needle") as u32;
+    assert_eq!(
+        response,
+        PrepareRenameResponse::RangeWithPlaceholder {
+            range: range(6, start, start + "a_proc".len() as u32),
+            placeholder: "a_proc".to_string(),
+        }
+    );
 }

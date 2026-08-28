@@ -113,6 +113,67 @@ impl Backend {
         publish_diagnostics(Arc::clone(&self.world), self.client.clone()).await;
     }
 
+    /// One `prepareRename` attempt against the world as it stands.
+    async fn prepare_rename_now(
+        &self,
+        uri: &Url,
+        at: Position,
+    ) -> Result<std::result::Result<PrepareRenameResponse, String>> {
+        let world = Arc::clone(&self.world);
+        let uri = uri.clone();
+        tokio::task::spawn_blocking(move || {
+            features::rename::prepare_rename(&world.blocking_read(), &uri, at)
+        })
+        .await
+        .map_err(|_| jsonrpc::Error::internal_error())
+    }
+
+    /// Run a document's pending debounced rebuild **now**, if it has one.
+    ///
+    /// `waitForActiveFileRebuildWithTimeout` — `renameProvider.ts:81-86`, and
+    /// the reason it exists: `didChange` puts the new text in the document
+    /// store straight away but leaves the rebuild 150ms out
+    /// ([`Backend::did_change`]), so a request arriving inside that window
+    /// finds an active-file cache describing the *previous* text while it
+    /// interprets the client's position against the *current* one. For a
+    /// rename that is not cosmetic — the answer is either nothing at all or,
+    /// worse, edits placed by stale ranges.
+    ///
+    /// The reference races a 100ms timeout against the rebuild it is waiting
+    /// for; here the rebuild is ours to run, so the pending task is cancelled
+    /// and the rebuild done inline instead. Racing would be strictly worse: a
+    /// timeout can expire with the cache still stale, and this cannot.
+    ///
+    /// Cancelling is safe even if the task has already begun. `abort` only
+    /// takes effect at an await point, so a rebuild already inside
+    /// `spawn_blocking` runs to completion; ours then repeats it, and a rebuild
+    /// is idempotent. The diagnostics the aborted task would have published are
+    /// published here for the same reason.
+    ///
+    /// Returns whether anything was pending, so a caller can tell a genuinely
+    /// empty answer from one worth asking for again.
+    async fn flush_pending_rebuild(&self, uri: &Url) -> bool {
+        let pending = self
+            .debounced
+            .lock()
+            .ok()
+            .and_then(|mut pending| pending.remove(uri));
+        let Some(task) = pending else {
+            return false;
+        };
+        task.abort();
+        let Ok(path) = uri.to_file_path() else {
+            return false;
+        };
+        let world = Arc::clone(&self.world);
+        let _ = tokio::task::spawn_blocking(move || {
+            scan::rebuild_file(&path, &mut world.blocking_write());
+        })
+        .await;
+        self.publish_diagnostics().await;
+        true
+    }
+
     /// The write phase of a rename: the cache bookkeeping the reference does
     /// once the edit has gone out (`renameTracking.ts`).
     ///
@@ -450,20 +511,29 @@ impl LanguageServer for Backend {
 
     /// `prepareRename` — V§8. Cache-only, so it runs entirely under the read
     /// guard; the refusals are the reference's error strings, verbatim.
+    ///
+    /// `getRenameItem` (`renameProvider.ts:71-74`): a lookup that found
+    /// nothing is tried once more after the document's pending rebuild has
+    /// been flushed, because "nothing here" and "nothing here *yet*" are the
+    /// same answer from inside the debounce window. See
+    /// [`Backend::flush_pending_rebuild`].
     async fn prepare_rename(
         &self,
         params: TextDocumentPositionParams,
     ) -> Result<Option<PrepareRenameResponse>> {
         let uri = params.text_document.uri;
         let at = params.position;
-        let world = Arc::clone(&self.world);
-        tokio::task::spawn_blocking(move || {
-            features::rename::prepare_rename(&world.blocking_read(), &uri, at)
-        })
-        .await
-        .map_err(|_| jsonrpc::Error::internal_error())?
-        .map(Some)
-        .map_err(rename_failed)
+        let answer = self.prepare_rename_now(&uri, at).await?;
+        let answer = match &answer {
+            Err(message)
+                if message == features::rename::CANNOT_RENAME
+                    && self.flush_pending_rebuild(&uri).await =>
+            {
+                self.prepare_rename_now(&uri, at).await?
+            }
+            _ => answer,
+        };
+        answer.map(Some).map_err(rename_failed)
     }
 
     /// `provideRenameEdits` — V§8, in the three phases
@@ -475,6 +545,12 @@ impl LanguageServer for Backend {
         let uri = position.text_document.uri;
         let at = position.position;
         let new_name = params.new_name;
+
+        // Unconditionally, and *before* planning rather than after a failure:
+        // a stale active-file cache does not only lose the match, it can hand
+        // back one whose ranges point at where the text used to be, and edits
+        // built from those would be placed wrong.
+        self.flush_pending_rebuild(&uri).await;
 
         let world = Arc::clone(&self.world);
         let plan = tokio::task::spawn_blocking(move || {
@@ -974,6 +1050,93 @@ mod tests {
             "the request must have queued behind the write lock, waited {waited:?}"
         );
         holder.await.expect("the write-lock holder finished");
+    }
+
+    /// The debounce window, through the handler — `getRenameItem`
+    /// (`renameProvider.ts:71-86`).
+    ///
+    /// `did_change` leaves the rebuild 150ms out, so a `prepareRename` sent
+    /// straight afterwards reads an active-file cache built from the text
+    /// before the edit. The direct call below is that request without the
+    /// handler around it, and it fails; the handler's own answer, which
+    /// flushes the pending rebuild and asks again, does not.
+    #[tokio::test]
+    async fn prepare_rename_flushes_the_documents_pending_rebuild() {
+        let dir = tempfile::Builder::new()
+            .prefix("runescript-debounce-")
+            .tempdir()
+            .expect("tempdir");
+        let write = |rel: &str, text: &str| {
+            let path = dir.path().join(rel);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            std::fs::write(&path, text).expect("write");
+            path
+        };
+        write("engine.rs2", "[command,mes](string $text)\n");
+        write("script.pack", "0=mes\n");
+        write("scripts/a.rs2", "[proc,a_proc](int $count)(int)\nreturn($count);\n");
+        let b_text = "[proc,b_proc](int $n)(int)\nreturn(~a_proc($n));\n";
+        let b = write("scripts/b.rs2", b_text);
+        let b_uri = Url::from_file_path(&b).expect("absolute");
+
+        let (service, _socket) = tower_lsp::LspService::new(Backend::new);
+        let backend = service.inner();
+        {
+            let mut world = backend.world.write().await;
+            world.roots = vec![dir.path().to_path_buf()];
+            let roots = world.roots.clone();
+            scan::full_scan_roots(&roots, &mut world);
+            world.docs.open(b_uri.clone(), b_text.to_string(), 1);
+            scan::open_document(&b, &mut world);
+        }
+
+        // The client types a new first line: `a_proc` moves from line 1 to 2.
+        let edited = format!("// a new first line\n{b_text}");
+        backend
+            .did_change(DidChangeTextDocumentParams {
+                text_document: VersionedTextDocumentIdentifier {
+                    uri: b_uri.clone(),
+                    version: 2,
+                },
+                content_changes: vec![TextDocumentContentChangeEvent {
+                    range: None,
+                    range_length: None,
+                    text: edited.clone(),
+                }],
+            })
+            .await;
+
+        let moved = Position {
+            line: 2,
+            character: 8,
+        };
+        assert_eq!(
+            features::rename::prepare_rename(&*backend.world.read().await, &b_uri, moved),
+            Err("Cannot rename".to_string()),
+            "the rebuild is still pending, so the cache has not caught up yet"
+        );
+
+        let response = backend
+            .prepare_rename(TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: b_uri },
+                position: moved,
+            })
+            .await
+            .expect("prepareRename must not fail")
+            .expect("the handler flushes the pending rebuild and finds the identifier");
+        assert_eq!(
+            response,
+            PrepareRenameResponse::RangeWithPlaceholder {
+                range: Range {
+                    start: moved,
+                    end: Position {
+                        line: 2,
+                        character: 14,
+                    },
+                },
+                placeholder: "a_proc".to_string(),
+            }
+        );
     }
 
     #[test]

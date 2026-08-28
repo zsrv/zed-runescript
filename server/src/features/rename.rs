@@ -59,7 +59,11 @@ use crate::text::{self, split_lines, Document};
 use crate::types::{match_type, MatchTypeId};
 
 /// The error strings, verbatim from `renameProvider.ts:18-27, 56, 218`.
-const CANNOT_RENAME: &str = "Cannot rename";
+///
+/// [`CANNOT_RENAME`] is public because it is also a *signal*: it is what
+/// [`locate`] finding nothing looks like from outside, which is the case the
+/// reference retries after a rebuild (`:71-74`).
+pub const CANNOT_RENAME: &str = "Cannot rename";
 const OUTSIDE_PROJECT: &str = "Cannot rename outside of a project";
 const NO_REFERENCES: &str = "Cannot find any references to rename";
 const TARGET_EXISTS: &str = "Target name already exists.";
@@ -199,12 +203,24 @@ impl Located<'_> {
     }
 }
 
-/// `getRenameItem` + `getItemAtPosition` — `renameProvider.ts:71-79`.
+/// `getItemAtPosition` — `renameProvider.ts:76-79`.
 ///
-/// The reference's 100ms race against the active-file rebuild (`:81-86`) has
-/// no counterpart here: this server's rebuild is synchronous under the same
-/// lock the request queues behind, so by the time the read guard is granted
-/// the active-file cache is already current.
+/// **This can be stale, and the caller has to deal with it.** `didChange`
+/// writes the new text into the document store immediately but schedules the
+/// rebuild 150ms later ([`crate::scan::DEBOUNCE_MS`],
+/// `backend.rs::did_change`), so inside that window the active-file cache still
+/// describes the *previous* text while the position below is interpreted
+/// against the *current* buffer. A cursor whose identifier has moved therefore
+/// resolves to nothing — or, worse, to a match whose stored ranges no longer
+/// say where anything is.
+///
+/// That window is exactly what `getRenameItem` (`:71-74`) covers by retrying
+/// after `waitForActiveFileRebuildWithTimeout` (`:81-86`). This port's
+/// equivalent is `Backend::flush_pending_rebuild`, which runs the pending
+/// rebuild inline instead of racing a timeout: [`crate::backend`] flushes
+/// before it plans a rename, and retries a `prepareRename` that came back
+/// empty. Nothing here may do it, because a rebuild needs the write lock and
+/// this runs under the read guard.
 fn locate<'a>(world: &'a World, uri: &Url, position: Position) -> Option<Located<'a>> {
     let path = uri.to_file_path().ok()?;
     let doc = world.docs.borrow(uri)?;
@@ -413,10 +429,15 @@ fn add_reference_edits(
             shapes: has_shape_file(old_name, &world.project_files),
         }
     } else {
-        // Every stored range is the *bare* word, the `interface:` prefix of a
-        // COMPONENT included: the tokenizer splits `bank_if:title` in two and
-        // only the identifier's cache key carries the qualified form, so a
-        // plain replacement is right for it too.
+        // Every stored range is the *bare* name, a COMPONENT's `interface:`
+        // prefix included — and **not** because the tokenizer splits the word,
+        // which it does not: `bank_if:title` stays one word. It is the
+        // reference *site* that starts after the colon
+        // (`identifierFactory.ts:17-19`, ported at `matching/factory.rs:54-62`:
+        // `index += colon + 1` for any qualified word `response()` did not
+        // prefix itself). Only the cache key carries the qualified form, so a
+        // plain replacement with the bare `adjustNewName` output is right here
+        // too, and the prefix is left to `EditKind::Prefix`.
         EditKind::Plain(new_name.to_string())
     };
     for (path, ranges) in &identifier.references {
