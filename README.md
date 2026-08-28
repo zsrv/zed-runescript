@@ -280,6 +280,14 @@ Zed then clones and compiles the tree-sitter grammars itself into a `grammars/`
 directory inside the extension — that directory is generated output and is
 gitignored, so there is nothing to build by hand there.
 
+Note that all three grammars are now fetched over the network: `confscript` and
+`linedata` live in this repository but are resolved from
+`https://github.com/zsrv/zed-runescript`, so a dev install needs that GitHub
+repository to exist and to contain the commits `extension.toml` pins. If you have
+an older `grammars/` directory left over from when those two were fetched from a
+local `file://` URL, delete it — Zed refuses to reuse a clone whose `origin`
+does not match the `repository` in the manifest.
+
 Zed also builds the extension itself (the crate at the repository root) as a
 wasm component, which needs a Rust toolchain. If you installed Rust with
 `rustup`, Zed adds the `wasm32-wasip2` target itself and there is nothing to
@@ -296,31 +304,13 @@ page (or restart Zed). Changes to `src/lib.rs` need a rebuild, which is
 
 ### Publishing checklist
 
-This extension is not ready to publish yet. Before submitting it to the Zed extension
-registry:
+Both in-repo grammars now point at `https://github.com/zsrv/zed-runescript`:
+`[grammars.confscript]` and `[grammars.linedata]` name that public URL and a commit
+in this repository's history that contains the corresponding `src/`, so the manifest
+is publish-ready as soon as the repository is pushed there. Before submitting it to
+the Zed extension registry:
 
-1. **Swap the `confscript` and `linedata` grammar sources from `file://` to GitHub.**
-   `extension.toml` currently points `[grammars.confscript].repository` and
-   `[grammars.linedata].repository` at a local `file:///…` URL for this clone, because
-   both grammars live inside this repository and Zed resolves every grammar by
-   `repository` + `commit`. That works for a dev extension on this machine only. Push
-   this repository to `https://github.com/zsrv/zed-runescript` and change both entries
-   to that public URL, together with the commit that contains the corresponding
-   `src/`:
-
-   ```toml
-   [grammars.confscript]
-   repository = "https://github.com/zsrv/zed-runescript"
-   commit = "<sha of the pushed commit containing tree-sitter-confscript/src>"
-   path = "tree-sitter-confscript"
-
-   [grammars.linedata]
-   repository = "https://github.com/zsrv/zed-runescript"
-   commit = "<sha of the pushed commit containing tree-sitter-linedata/src>"
-   path = "tree-sitter-linedata"
-   ```
-
-2. **Tag a release so the server binaries exist before publishing.** Users who
+1. **Tag a release so the server binaries exist before publishing.** Users who
    do not have `runescript-language-server` on `$PATH` get it from the latest
    GitHub release, so a published extension with no release behind it starts
    with a failed language server. Push a `v*` tag first: `.github/workflows/
@@ -335,8 +325,11 @@ registry:
 
 Whenever `tree-sitter-confscript/grammar.js` or `tree-sitter-linedata/grammar.js`
 changes, re-run `npx tree-sitter-cli@0.24.7 generate` in that grammar's directory,
-commit the regenerated `src/`, and bump that grammar's `commit` — Zed compiles the
-committed `src/parser.c` and never runs `generate` itself.
+commit the regenerated `src/`, push, and bump that grammar's `commit` in
+`extension.toml` to the pushed sha — Zed fetches the grammar from
+`https://github.com/zsrv/zed-runescript` at exactly that commit, compiles the
+committed `src/parser.c`, and never runs `generate` itself. A `commit` that has not
+been pushed yet resolves for nobody, so the push has to land before the bump does.
 
 ## Differences from the VS Code extension
 
