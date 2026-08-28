@@ -13,10 +13,10 @@ commit = "cf85bbd5da0c5ad243301d889c7f84d790a4cae4"
 
 [grammars.confscript]
 repository = "https://github.com/zsrv/zed-runescript"
-commit = "364924e66c9b39f79b028734d6d3171b1933902a"
+commit = "e6e74408d1f118bf46d6bbba54c736bcc7a671ad"
 path = "tree-sitter-confscript"
 
 [grammars.linedata]
 repository = "https://github.com/zsrv/zed-runescript"
-commit = "228a500b0152c8e5fa1320953a751221d0881f8e"
+commit = "e6e74408d1f118bf46d6bbba54c736bcc7a671ad"
 path = "tree-sitter-linedata"
