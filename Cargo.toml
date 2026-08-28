@@ -1,0 +1,22 @@
+[package]
+name = "zed-runescript"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+# This is the Zed extension itself: a wasm component built for
+# `wasm32-wasip2`. The language server lives in `server/`, which carries its
+# own empty `[workspace]` table and is deliberately NOT a member here — it is a
+# native binary crate and must never be dragged into the wasm build.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+# Pinned to 0.7.0 on purpose: 0.8.0 is unpublished (`publish = false`
+# upstream) and only accepted by Dev/Nightly Zed builds, while Stable and
+# Preview accept api version <= 0.7.0.
+zed_extension_api = "0.7.0"

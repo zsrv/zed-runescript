@@ -20,3 +20,75 @@ path = "tree-sitter-confscript"
 repository = "https://github.com/zsrv/zed-runescript"
 commit = "e6e74408d1f118bf46d6bbba54c736bcc7a671ad"
 path = "tree-sitter-linedata"
+
+# The language server (the `server/` crate). The table key is the id Zed
+# reports back to the extension and the key users write settings under:
+# `lsp.runescript-language-server`.
+[language_servers.runescript-language-server]
+languages = [
+  "RuneScript",
+  "ClientScript",
+  "LobbyScript",
+  "ServerScript",
+  "GlobalScript",
+  "Object Config",
+  "Location Config",
+  "NPC Config",
+  "Database Table Config",
+  "Database Row Config",
+  "Param Config",
+  "Struct Config",
+  "Enum Config",
+  "Var Player Config",
+  "Var Bit Config",
+  "Var NPC Config",
+  "Var Shared Config",
+  "Inventory Config",
+  "Sequence Config",
+  "Spot Animation Config",
+  "Message Animation Config",
+  "Identity Kit Config",
+  "Hunt Mode Config",
+  "Floor Config",
+  "Interface",
+  "Constants",
+  "Pack File",
+  "Pack Order File",
+  "Image Options",
+  "Map",
+]
+
+# Zed would otherwise send its own language name as the LSP `languageId`.
+# The server keys every feature off the reference extension's VS Code
+# language ids, so map each one explicitly.
+[language_servers.runescript-language-server.language_ids]
+"RuneScript"               = "runescript"
+"ClientScript"             = "clientscript"
+"LobbyScript"              = "lobbyscript"
+"ServerScript"             = "serverscript"
+"GlobalScript"             = "globalscript"
+"Object Config"            = "objconfig"
+"Location Config"          = "locconfig"
+"NPC Config"               = "npcconfig"
+"Database Table Config"    = "dbtableconfig"
+"Database Row Config"      = "dbrowconfig"
+"Param Config"             = "paramconfig"
+"Struct Config"            = "structconfig"
+"Enum Config"              = "enumconfig"
+"Var Player Config"        = "varpconfig"
+"Var Bit Config"           = "varbitconfig"
+"Var NPC Config"           = "varnconfig"
+"Var Shared Config"        = "varsconfig"
+"Inventory Config"         = "invconfig"
+"Sequence Config"          = "seqconfig"
+"Spot Animation Config"    = "spotanimconfig"
+"Message Animation Config" = "mesanimconfig"
+"Identity Kit Config"      = "idkconfig"
+"Hunt Mode Config"         = "huntconfig"
+"Floor Config"             = "floconfig"
+"Interface"                = "interface"
+"Constants"                = "constants"
+"Pack File"                = "pack"
+"Pack Order File"          = "packorder"
+"Image Options"            = "opt"
+"Map"                      = "jm2"

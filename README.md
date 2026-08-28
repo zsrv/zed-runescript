@@ -3,7 +3,10 @@
 A [Zed](https://zed.dev) extension providing language support for **RuneScript**.
 
 It is a port of the [RuneScriptLanguage](https://github.com/LostCityRS/RuneScriptLanguage)
-VS Code extension, and registers the same 30 languages that extension does.
+VS Code extension: it registers the same 30 languages that extension does, gives
+them tree-sitter highlighting, and ships a [language server](#language-server)
+that provides hover, completion, go-to-definition, references, rename,
+signature help, diagnostics, colours, inlay hints and code lens.
 
 ## Supported languages
 
@@ -102,6 +105,121 @@ structure and only classifies tokens. It highlights integers, `NxN` sizes, `====
 section dividers and comments. Any input is valid by construction, so it never
 produces parse errors.
 
+## Language server
+
+Highlighting is only half the extension. The other half is
+**`runescript-language-server`**, a Rust LSP server that lives in
+[`server/`](server/) (see [`server/README.md`](server/README.md)) and is a port
+of the "smart layer" the VS Code extension implements in TypeScript. It scans
+the whole project on startup, watches it for changes, and answers requests from
+an index of every declaration in it.
+
+### Features
+
+| Feature | What you get |
+| --- | --- |
+| Hover | Declarations and signatures for procs, labels, commands, config entries, params, enums, constants, local/game variables, interfaces and map squares. |
+| Go to definition | Jumps from any reference to its declaration, across files. |
+| Find references | All uses of a proc, label, config entry, param, constant or variable. |
+| Rename | With prepare-rename, across the project; renaming a `.if`/`.synth`/`.mid`/`.ob2` file also rewrites the references to it. |
+| Completion | Triggered by `` $ ^ % ~ @ ` > , [ ( = `` and space — procs after `~`, labels after `@`, config entries by expected type, param and enum keys, and so on. |
+| Signature help | Parameter-by-parameter help for proc, label and command calls, and for config keys. |
+| Diagnostics | Unknown identifiers, and references to files that are not in the project. |
+| Document colors | Colour swatches and a picker for `recol*` pairs in config files, and 24-bit colours in `.flo` and `.if`. |
+| Inlay hints | The five VS Code decoration managers (npc, obj, hunt, inv, enum) plus `.jm2` map annotations, rendered at end of line. |
+| Semantic tokens | Full and delta, classifying the identifiers the tree-sitter queries cannot resolve on their own. |
+| Code lens | `.jm2` section jumps — each `====` header links to the next section, and the last wraps back to the top. |
+
+### How the server binary is found
+
+The extension resolves the binary in this order, stopping at the first hit:
+
+1. **`lsp.runescript-language-server.binary.path`** from your Zed settings, if
+   set. An explicit override is never second-guessed.
+2. The path resolved earlier in the session, if it still points at a file.
+3. **`runescript-language-server` on `$PATH`.** This is the development path:
+
+   ```sh
+   cargo install --path server
+   ```
+
+   Reinstall that way whenever you change the server, then restart Zed (or
+   reload the dev extension) to pick the new binary up.
+4. Otherwise the matching asset from the latest
+   [GitHub release](https://github.com/zsrv/zed-runescript/releases) is
+   downloaded into the extension's own work directory. Older versions there are
+   removed once a new one installs.
+
+### Settings
+
+The server is configured under the `lsp.runescript-language-server` key:
+
+```json
+{
+  "lsp": {
+    "runescript-language-server": {
+      "binary": {
+        "path": "/absolute/path/to/runescript-language-server",
+        "arguments": [],
+        "env": {}
+      },
+      "initialization_options": {
+        "hover": { "enabled": true },
+        "diagnostics": { "enabled": true }
+      }
+    }
+  }
+}
+```
+
+Both `initialization_options` toggles default to `true` and mirror the VS Code
+extension's `runescript.hover.enabled` / `runescript.diagnostics.enabled`.
+**They are read once, at startup.** The server has no
+`workspace/didChangeConfiguration` handler, so after flipping one, reload the
+window (or restart the language server) rather than expecting a live update.
+
+Several features render only if Zed itself is configured to show them:
+
+| Zed setting | Default | Affects |
+| --- | --- | --- |
+| `semantic_tokens` | `"off"` | Semantic highlighting. Set it to `"combined"` or `"full"` to see any. |
+| `editor.code_lens` | on | The `.jm2` section-jump lenses. |
+| `editor.lsp_document_colors` | `"inlay"` | How colour swatches are drawn: `"none"`, `"inlay"`, `"border"` or `"background"`. |
+| `inlay_hints.enabled` | `false` | Every inlay hint, map annotations included. Can be set per language. |
+
+### When features switch on
+
+Following the VS Code extension, the server offers hover, definition,
+references, rename, completion, signature help, semantic tokens and diagnostics
+for a file only once the workspace actually looks like a project **for that
+file's type**:
+
+- Script files (`.rs2`, `.cs2`, `.ls2`, `.ss2`, `.gs2`) need both an
+  `engine.rs2` and a `script.pack` somewhere in the workspace.
+- A config file needs the pack file for its own type — `obj.pack` for `.obj`,
+  `npc.pack` for `.npc`, and so on. A few share one: `.if` uses
+  `interface.pack`, and `.varp` / `.varbit` / `.vars` / `.varn` all use
+  `var.pack`.
+- `.constant` and `.pack` files need no pack file at all.
+- A file outside every workspace folder gets nothing.
+
+Document colors, inlay hints and code lens are **not** gated — they are legible
+from the file's own text — so a lone `.jm2` or `.flo` opened outside a project
+still gets them.
+
+### Known rough edges pending live-Zed verification
+
+The server is covered by unit tests and by end-to-end tests that drive it over
+a real LSP connection, but two rendering details have been reasoned about
+rather than watched in the editor:
+
+- **Hover HTML-ish tags.** Some hovers carry the game's own `<col=...>`-style
+  tags inside their markdown; Zed's markdown renderer may swallow or mangle
+  them.
+- **Completion `additionalTextEdits`.** A few completions insert text away from
+  the cursor as well as at it. Whether Zed applies those alongside the primary
+  edit exactly as emitted has not been confirmed against the editor.
+
 ## Known limitations
 
 The `confscript` grammar parses the whole LostCityRS/Content config corpus
@@ -133,11 +251,23 @@ locally:
 4. Select the directory containing this `README.md` (the one with `extension.toml`).
 
 Zed then clones and compiles the tree-sitter grammars itself into a `grammars/`
-directory inside the extension — that directory is generated output and is gitignored,
-so there is nothing to build by hand and no toolchain to install.
+directory inside the extension — that directory is generated output and is
+gitignored, so there is nothing to build by hand there.
+
+Zed also builds the extension itself (the crate at the repository root) as a
+wasm component, which needs a Rust toolchain with the `wasm32-wasip2` target:
+
+```sh
+rustup target add wasm32-wasip2
+```
+
+The language server is a separate native binary that Zed downloads from the
+latest GitHub release — see [Language server](#language-server) for how to
+point the extension at a locally built one instead.
 
 To pick up changes to the query files, reload the dev extension from the Extensions
-page (or restart Zed).
+page (or restart Zed). Changes to `src/lib.rs` need a rebuild, which is
+`zed: rebuild dev extension` from the command palette.
 
 ### Publishing checklist
 
@@ -165,6 +295,15 @@ registry:
    path = "tree-sitter-linedata"
    ```
 
+2. **Tag a release so the server binaries exist before publishing.** Users who
+   do not have `runescript-language-server` on `$PATH` get it from the latest
+   GitHub release, so a published extension with no release behind it starts
+   with a failed language server. Push a `v*` tag first: `.github/workflows/
+   release.yml` builds the server on five native runners and uploads
+   `runescript-language-server-{aarch64,x86_64}-{apple-darwin,unknown-linux-gnu}`
+   and `runescript-language-server-x86_64-pc-windows-msvc.exe`. Those asset
+   names are what `src/lib.rs` looks for — keep the two in sync.
+
 Whenever `tree-sitter-confscript/grammar.js` or `tree-sitter-linedata/grammar.js`
 changes, re-run `npx tree-sitter-cli@0.24.7 generate` in that grammar's directory,
 commit the regenerated `src/`, and bump that grammar's `commit` — Zed compiles the
@@ -176,17 +315,21 @@ The following features from
 [RuneScriptLanguage](https://github.com/LostCityRS/RuneScriptLanguage) are deliberately
 **not** included:
 
-- **No hover, completion, go-to-definition, find-references, rename, signature help,
-  diagnostics, color pickers, inlay decorations or CodeLens.** In VS Code these are
-  implemented as an in-process TypeScript "smart layer" that indexes the project.
-  Zed only exposes those capabilities to extensions through the Language Server
-  Protocol, and no RuneScript language server exists to plug in. Porting the smart
-  layer would mean writing that language server first, which is out of scope here.
 - **No file-type icons.** A Zed extension can ship a complete icon theme, but it
   cannot contribute icons for individual file types the way a VS Code extension can.
-- **Reduced `.jm2` support.** The file type is registered and tokens are highlighted,
-  but the VS Code extension's real value for map dumps came from CodeLens and editor
-  decorations — features that cannot be ported (see above).
+- **Editor decorations become inlay hints.** VS Code pushes
+  `TextEditorDecorationType`s; LSP has no equivalent, so the five decoration
+  managers and the `.jm2` map annotations are served as inlay hints instead —
+  same text, end of line, and off unless `inlay_hints` is enabled.
+- **The `.jm2` CodeLens navigates through the server.** The VS Code command
+  moved the editor's selection directly, which a language server cannot do. The
+  lens instead invokes a server command that answers with
+  `window/showDocument` at the target line.
+
+Everything else from the VS Code extension's smart layer — hover, completion,
+go-to-definition, find-references, rename, signature help, diagnostics, colour
+pickers, decorations and CodeLens — **is** included, by way of the bundled
+language server described above.
 
 ## License
 

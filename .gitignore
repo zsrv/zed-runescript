@@ -1,4 +1,7 @@
 grammars
 node_modules
+# Cargo build output, for both the extension crate at the root and server/.
+# The lockfiles are committed: both crates build binaries, not libraries.
+target/
 .superpowers/
 .claude/
