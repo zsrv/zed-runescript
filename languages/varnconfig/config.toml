@@ -1,0 +1,10 @@
+name = "Var NPC Config"
+grammar = "confscript"
+path_suffixes = ["varn"]
+line_comments = ["// "]
+block_comment = { start = "/* ", prefix = "* ", end = "*/", tab_size = 1 }
+word_characters = [".", ":"]
+brackets = [
+    { start = "[", end = "]", close = true, newline = false },
+    { start = "\"", end = "\"", close = true, newline = false },
+]

@@ -1,0 +1,9 @@
+name = "Map"
+grammar = "linedata"
+path_suffixes = ["jm2"]
+line_comments = ["// "]
+block_comment = { start = "/* ", prefix = "* ", end = "*/", tab_size = 1 }
+brackets = [
+    { start = "[", end = "]", close = true, newline = false },
+    { start = "\"", end = "\"", close = true, newline = false },
+]
