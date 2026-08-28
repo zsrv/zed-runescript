@@ -5,6 +5,7 @@ schema_version = 1
 authors = ["LostCityRS"]
 description = "RuneScript and LostCity config file support."
 repository = "https://github.com/LostCityRS/zed-runescript"
+snippets = ["./snippets/runescript.json"]
 
 [grammars.runescript]
 repository = "https://github.com/LostCityRS/tree-sitter-runescript"

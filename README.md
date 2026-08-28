@@ -16,6 +16,10 @@ A [Zed](https://zed.dev) extension providing language support for **RuneScript**
   suppressed inside strings.
 - **Auto-indent** inside `{ ... }` and `( ... )` blocks.
 - **Comment toggling** for `//` line comments and `/* */` block comments.
+- **20 snippets** ported from the VS Code extension: dialogue helpers (`chatnpc`,
+  `chatplayer`, `mes`, `mesbox`, `objbox`), multi-option menus (`multi2`…`multi5` and
+  their `_header` variants), `proc` / `label` scaffolds (with and without params), a
+  drop-table skeleton (`drop`) and `givexp`.
 
 Note that `.cs2`, `.ls2`, `.ss2` and `.gs2` get full highlighting here — in the VS Code
 extension those suffixes were registered but had no grammar attached.
