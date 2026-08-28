@@ -345,6 +345,74 @@ fn every_reference_post_processor_is_assigned() {
 }
 
 #[test]
+fn hover_language_is_stored_already_resolved() {
+    // `getHoverLanguage` (`hoverConfigResolver.ts:12-14`) is
+    // `match.hoverConfig?.language ?? 'runescript'`, and every consumer goes
+    // through it (`identifierFactory.ts:31, :44`). This table stores the
+    // resolved value, exactly as it stores the resolved `blockSkipLines`
+    // default from the sibling `getBlockSkipLines` (`:16-18`), so no match type
+    // may carry an empty language sentinel.
+    for m in all_match_types() {
+        assert!(
+            !m.hover.language.is_empty(),
+            "{:?} has an unresolved hover language",
+            m.id
+        );
+    }
+
+    // `matchType.ts` writes `language:` 21 times, twice as 'runescript'
+    // (LOCAL_VAR :21, DBCOLUMN :112); the other 19 are the config languages
+    // below. Every remaining match type leaves it undefined and so resolves to
+    // 'runescript'.
+    let explicit: HashSet<&str> = all_match_types()
+        .iter()
+        .filter(|m| m.hover.language != "runescript")
+        .map(|m| m.hover.language)
+        .collect();
+    assert_eq!(
+        explicit,
+        HashSet::from([
+            "varpconfig",
+            "constants",
+            "seqconfig",
+            "spotanimconfig",
+            "huntconfig",
+            "floconfig",
+            "locconfig",
+            "npcconfig",
+            "objconfig",
+            "invconfig",
+            "enumconfig",
+            "dbrowconfig",
+            "dbtableconfig",
+            "interface",
+            "paramconfig",
+            "idkconfig",
+            "mesanimconfig",
+            "structconfig",
+        ]),
+        "the non-runescript hover languages"
+    );
+    // INTERFACE and COMPONENT share 'interface' (matchType.ts:130, :136), so
+    // 19 explicit non-runescript entries collapse to 18 distinct languages.
+    assert_eq!(
+        all_match_types()
+            .iter()
+            .filter(|m| m.hover.language != "runescript")
+            .count(),
+        19
+    );
+    assert_eq!(
+        all_match_types()
+            .iter()
+            .filter(|m| m.hover.language == "runescript")
+            .count(),
+        29,
+        "2 explicit + 20 undefined with a hoverConfig + 7 noop without one"
+    );
+}
+
+#[test]
 fn hover_configs_match_the_reference() {
     use HoverItem::*;
 
@@ -361,11 +429,11 @@ fn hover_configs_match_the_reference() {
     assert_eq!(lv.language, "runescript");
     assert_eq!(lv.block_skip_lines, 0);
 
-    // types.ts:232 — blockSkipLines defaults to 1.
+    // hoverConfigResolver.ts:17 — blockSkipLines defaults to 1.
     assert_eq!(match_type(MatchTypeId::Label).hover.block_skip_lines, 1);
     assert_eq!(match_type(MatchTypeId::Proc).hover.block_skip_lines, 1);
-    // ...and language defaults to unset.
-    assert_eq!(match_type(MatchTypeId::Proc).hover.language, "");
+    // ...and hoverConfigResolver.ts:13 — language defaults to "runescript".
+    assert_eq!(match_type(MatchTypeId::Proc).hover.language, "runescript");
     assert_eq!(
         match_type(MatchTypeId::Proc).hover.declaration_items,
         &[Title, Info, Signature]

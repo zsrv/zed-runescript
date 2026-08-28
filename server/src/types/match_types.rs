@@ -4,10 +4,13 @@
 //! the registry is a `static` array indexed by [`MatchTypeId`], so lookup is
 //! an array index and the whole table is built at compile time.
 //!
-//! Fields the reference leaves `undefined` are represented by their documented
-//! defaults: `types`/`fileTypes`/`configInclusions` become empty slices, the
-//! optional booleans become `false`, `hoverConfig.blockSkipLines` becomes `1`
-//! (`src/types.ts:232`) and `hoverConfig.language` becomes `""`.
+//! Fields the reference leaves `undefined` are stored here already resolved to
+//! the value `src/resource/hoverConfigResolver.ts` substitutes, so consumers
+//! never have to re-apply a default: `types`/`fileTypes`/`configInclusions`
+//! become empty slices (`:5, :9, :21`), the optional booleans become `false`,
+//! `hoverConfig.blockSkipLines` becomes `1` (`:17`, documented at
+//! `src/types.ts:232`) and `hoverConfig.language` becomes `"runescript"`
+//! (`:13`).
 
 use super::Type;
 
@@ -170,8 +173,10 @@ pub enum HoverItem {
 /// `HoverConfig` — `src/types.ts:225-236`.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct HoverConfig {
-    /// Fenced-code language for the code block; `""` when the reference leaves
-    /// it undefined.
+    /// Fenced-code language for the code block. Already resolved: where the
+    /// reference leaves `language` undefined, `getHoverLanguage`
+    /// (`hoverConfigResolver.ts:12-14`) substitutes `"runescript"`, and that is
+    /// what this field holds.
     pub language: &'static str,
     /// Items shown when hovering a declaration.
     pub declaration_items: &'static [HoverItem],
@@ -250,8 +255,11 @@ const DEFAULTS: MatchType = MatchType {
     post: None,
 };
 
+/// Every hover field at the value `hoverConfigResolver.ts` resolves it to when
+/// the reference leaves it undefined — `'runescript'` for `language` (`:13`)
+/// and `1` for `blockSkipLines` (`:17`).
 const HOVER_DEFAULTS: HoverConfig = HoverConfig {
-    language: "",
+    language: "runescript",
     declaration_items: &[],
     reference_items: &[],
     block_skip_lines: 1,
