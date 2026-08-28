@@ -327,7 +327,20 @@ impl IdentifierCache {
                 range: decl_range,
                 pack_id: context_pack_id.as_deref(),
             },
-            || unreachable!("the identifier was just inserted"),
+            // The identifier was inserted two lines up, so `put_reference`
+            // finds it and never calls this. It is a `panic!` in waiting all
+            // the same: this runs once per declaration in a workspace scan,
+            // over whatever the user's tree happens to contain, and a server
+            // that aborts on a surprising file is a worse answer than one that
+            // logs and carries on. The fallback is the reference-only skeleton
+            // `put_reference` would have built for an undeclared name.
+            || {
+                eprintln!(
+                    "runescript: declaration {name}/{match_id:?} vanished between \
+                     insert and reference; rebuilding it as a reference"
+                );
+                Identifier::for_reference(&name, match_id)
+            },
             completion,
             ids,
         );

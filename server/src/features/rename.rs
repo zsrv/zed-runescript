@@ -55,7 +55,7 @@ use crate::cache::{Identifier, IdentifierKey, Item, LineEdit, RefRange};
 use crate::filetype::FileKind;
 use crate::matching::{has_shape_file, MatchContext};
 use crate::scan::World;
-use crate::text::{self, split_lines, Document};
+use crate::text::{self, Document};
 use crate::types::{match_type, MatchTypeId};
 
 /// The error strings, verbatim from `renameProvider.ts:18-27, 56, 218`.
@@ -740,9 +740,9 @@ impl RenamePlan {
         };
 
         for file in self.files {
-            let lines = file
-                .lines
-                .unwrap_or_else(|| read_lines(&file.path, &file.edits));
+            let lines = file.lines.unwrap_or_else(|| {
+                super::read_lines(&file.path, file.edits.iter().map(|edit| edit.range.0))
+            });
             let mut text_edits: Vec<TextEdit> = Vec::new();
             let mut line_edits: Vec<LineEdit> = Vec::new();
             for edit in &file.edits {
@@ -899,25 +899,6 @@ fn split_model_reference(text: &str, shapes: bool) -> (&str, &str) {
         return (text, "");
     }
     (&text[..underscore], &text[underscore..])
-}
-
-/// The text of just the lines the edits name, read from disk.
-///
-/// Only ever called from [`RenamePlan::resolve`], i.e. never under the world
-/// lock, and only for files the client does not have open.
-fn read_lines(path: &Path, edits: &[PendingEdit]) -> HashMap<u32, String> {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return HashMap::new();
-    };
-    let lines = split_lines(&text);
-    edits
-        .iter()
-        .filter_map(|edit| {
-            lines
-                .get(edit.range.0 as usize)
-                .map(|line| (edit.range.0, line.to_string()))
-        })
-        .collect()
 }
 
 impl FileGlob {

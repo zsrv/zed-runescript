@@ -145,6 +145,13 @@ The extension resolves the binary in this order, stopping at the first hit:
 
    Reinstall that way whenever you change the server, then restart Zed (or
    reload the dev extension) to pick the new binary up.
+
+   **This step permanently shadows step 4.** `cargo install` puts the binary in
+   `~/.cargo/bin`, which is on `$PATH`, so from then on the extension uses that
+   copy and never downloads a release build again — including after you update
+   the extension, and it will keep using a stale locally built server until you
+   notice. To go back to the released binary, `cargo uninstall
+   runescript-language-server` (or remove it from `$PATH`) and restart Zed.
 4. Otherwise the matching asset from the latest
    [GitHub release](https://github.com/zsrv/zed-runescript/releases) is
    downloaded into the extension's own work directory. Older versions there are
@@ -201,11 +208,18 @@ file's type**:
   `interface.pack`, and `.varp` / `.varbit` / `.vars` / `.varn` all use
   `var.pack`.
 - `.constant` and `.pack` files need no pack file at all.
-- A file outside every workspace folder gets nothing.
+- A file outside every workspace folder gets nothing — with the `.jm2`
+  exception below.
+- **`.jm2` hover and go-to-definition are deliberately ungated.** The VS Code
+  extension's gate would demand a `jm2.pack`, and no real content tree has one,
+  so applying it would switch the map features off everywhere instead of only
+  outside a project. What bounds them instead is their own requirement: a map
+  square resolves through the id cache, which only a scanned workspace fills,
+  so a `.jm2` opened on its own still answers nothing.
 
-Document colors, inlay hints and code lens are **not** gated — they are legible
-from the file's own text — so a lone `.jm2` or `.flo` opened outside a project
-still gets them.
+Document colors, inlay hints and code lens are **not** gated either — they are
+legible from the file's own text — so a lone `.jm2` or `.flo` opened outside a
+project still gets them.
 
 ### Known rough edges
 

@@ -44,12 +44,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tower_lsp::lsp_types::{Diagnostic, DiagnosticSeverity, Position, Range, Url};
+use tower_lsp::lsp_types::{Diagnostic, DiagnosticSeverity, Url};
 
 use crate::cache::{Identifier, IdentifierKey, RefRange};
 use crate::matching::{FileInfo, MatchResult};
 use crate::scan::{DiagnosticsStore, RebuildContext, RebuildObserver, World};
-use crate::text::{self, split_lines};
 use crate::types::{all_match_types, match_type, MatchTypeId};
 
 /// `newDiagnostic.source = 'runescript'` — `diagnostics.ts:91`.
@@ -734,9 +733,9 @@ impl PendingDiagnostics {
         self.files
             .into_iter()
             .map(|file| {
-                let lines = file
-                    .lines
-                    .unwrap_or_else(|| read_lines(&file.path, &file.diagnostics));
+                let lines = file.lines.unwrap_or_else(|| {
+                    super::read_lines(&file.path, file.diagnostics.iter().map(|raw| raw.range.0))
+                });
                 let diagnostics = file
                     .diagnostics
                     .iter()
@@ -781,52 +780,18 @@ pub fn take_pending(world: &World) -> PendingDiagnostics {
 
 /// One raw diagnostic in LSP terms — `diagnostics.ts:85, 90-91`: the word's
 /// range with its end pushed one column past, Warning, source `runescript`.
+///
+/// The range conversion is [`super::lsp_range`]'s — the same inclusive-end
+/// byte triple, converted the same way, including the "no line text, so send
+/// the byte columns" fallback.
 fn to_lsp(raw: &RawDiagnostic, line_text: Option<&str>) -> Diagnostic {
-    let (line, start, end) = raw.range;
-    let (start, end) = match line_text {
-        Some(text) => (
-            text::byte_to_utf16(text, start as usize),
-            text::byte_to_utf16(text, end as usize + 1),
-        ),
-        // Without the line's text there is nothing to convert against, so the
-        // byte columns go out as they are: correct for the ASCII that
-        // RuneScript source almost entirely is, and better than dropping the
-        // warning.
-        None => (start, end + 1),
-    };
     Diagnostic {
-        range: Range {
-            start: Position {
-                line,
-                character: start,
-            },
-            end: Position {
-                line,
-                character: end,
-            },
-        },
+        range: super::lsp_range(raw.range, line_text),
         severity: Some(DiagnosticSeverity::WARNING),
         source: Some(raw.source.to_string()),
         message: raw.message.clone(),
         ..Diagnostic::default()
     }
-}
-
-/// The text of just the lines the diagnostics name, read from disk. Called only
-/// from [`PendingDiagnostics::resolve`], i.e. never under the world lock.
-fn read_lines(path: &Path, diagnostics: &[RawDiagnostic]) -> HashMap<u32, String> {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return HashMap::new();
-    };
-    let lines = split_lines(&text);
-    diagnostics
-        .iter()
-        .filter_map(|raw| {
-            lines
-                .get(raw.range.0 as usize)
-                .map(|text| (raw.range.0, text.to_string()))
-        })
-        .collect()
 }
 
 #[cfg(test)]

@@ -12,9 +12,11 @@
 //! and converted afterwards. See that type for why.
 //!
 //! Disk reads do happen — that is what the deferral is *for*. They happen only
-//! after the guard is dropped: [`PendingLocations::resolve`] and
-//! `diagnostics::read_lines` (via `PendingDiagnostics::resolve`) both read
-//! files, and both are called from [`crate::backend`] with no lock in hand.
+//! after the guard is dropped, through the one reader [`read_lines`]: the three
+//! `resolve` methods ([`PendingLocations::resolve`],
+//! [`diagnostics::PendingDiagnostics::resolve`] and
+//! [`rename::RenamePlan::resolve`]) all call it, and [`crate::backend`] calls
+//! each of them with no lock in hand and on a blocking thread.
 
 pub mod code_lens;
 pub mod colors;
@@ -223,9 +225,9 @@ impl PendingLocations {
     pub fn resolve(self) -> Vec<Location> {
         let mut locations = self.ready;
         for file in self.files {
-            let lines = file
-                .lines
-                .unwrap_or_else(|| read_lines(&file.path, &file.ranges));
+            let lines = file.lines.unwrap_or_else(|| {
+                read_lines(&file.path, file.ranges.iter().map(|(line, _, _)| *line))
+            });
             for range in file.ranges {
                 locations.push(Location {
                     uri: file.uri.clone(),
@@ -243,32 +245,45 @@ impl PendingLocations {
     }
 }
 
-/// The text of just the lines `ranges` names, read from disk.
+/// The text of just the lines `wanted` names, read from disk.
 ///
-/// Called only from [`PendingLocations::resolve`], i.e. never while the world
-/// lock is held. A file that cannot be read yields no lines, and its ranges go
+/// **The one disk reader the deferred-resolution pattern has**, shared by all
+/// three `resolve` methods. It used to be copied once per feature — three
+/// identical walks keyed off three different "list of things that name a line"
+/// types — and a copy is exactly what lets the invariants below drift.
+///
+/// Two of those invariants: it is never called while the world lock is held
+/// (every caller is a `resolve`, and `resolve` runs after the guard is
+/// dropped), and a file that cannot be read yields no lines, so its ranges go
 /// out unconverted rather than being dropped.
-fn read_lines(path: &Path, ranges: &[RefRange]) -> HashMap<u32, String> {
+pub(crate) fn read_lines(
+    path: &Path,
+    wanted: impl IntoIterator<Item = u32>,
+) -> HashMap<u32, String> {
     let Ok(text) = std::fs::read_to_string(path) else {
         return HashMap::new();
     };
     let lines = split_lines(&text);
-    ranges
-        .iter()
-        .filter_map(|(line, _, _)| {
+    wanted
+        .into_iter()
+        .filter_map(|line| {
             lines
-                .get(*line as usize)
-                .map(|text| (*line, text.to_string()))
+                .get(line as usize)
+                .map(|text| (line, text.to_string()))
         })
         .collect()
 }
 
 /// A cached `(line, start, end)` as an LSP range, `end` made exclusive.
 ///
+/// Shared with `diagnostics::to_lsp`, whose warning ranges are the same
+/// inclusive-end byte triples and were being converted by a second copy of
+/// this.
+///
 /// Without the line's text there is nothing to convert against, so the byte
 /// columns go out as they are: correct for the ASCII that RuneScript source
 /// almost entirely is, and better than dropping the location.
-fn lsp_range(range: RefRange, line_text: Option<&str>) -> Range {
+pub(crate) fn lsp_range(range: RefRange, line_text: Option<&str>) -> Range {
     let (line, start, end) = range;
     match line_text {
         Some(text) => Range {
