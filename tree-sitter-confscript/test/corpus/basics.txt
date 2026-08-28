@@ -1,0 +1,68 @@
+================
+section with properties
+================
+
+[dramen_staff]
+name=Dramen staff
+desc=A magical staff, 1/2 price. // trailing comment
+weight=2lb
+members=yes
+param=attackrate,4
+recol1s=8256
+
+----
+
+(source_file
+  (section
+    (identifier))
+  (property
+    (identifier)
+    (values
+      (value)))
+  (property
+    (identifier)
+    (values
+      (value)
+      (value)))
+  (comment)
+  (property
+    (identifier)
+    (values
+      (value)))
+  (property
+    (identifier)
+    (values
+      (value)))
+  (property
+    (identifier)
+    (values
+      (value)
+      (value)))
+  (property
+    (identifier)
+    (values
+      (value))))
+
+================
+constants and comments
+================
+
+// file header
+^max_int = 2147483647
+/* block
+   comment */
+^min_int = -2147483648
+
+----
+
+(source_file
+  (comment)
+  (property
+    (identifier)
+    (values
+      (value)))
+  (comment)
+  (property
+    (identifier)
+    (values
+      (value))))

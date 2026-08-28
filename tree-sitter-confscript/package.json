@@ -1,0 +1,7 @@
+{
+  "name": "tree-sitter-confscript",
+  "version": "0.1.0",
+  "description": "Tree-sitter grammar for LostCity config files",
+  "main": "bindings/node",
+  "license": "MIT"
+}

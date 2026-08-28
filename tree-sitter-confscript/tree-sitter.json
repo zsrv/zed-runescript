@@ -1,0 +1,50 @@
+{
+  "grammars": [
+    {
+      "name": "confscript",
+      "camelcase": "Confscript",
+      "scope": "source.confscript",
+      "path": ".",
+      "file-types": [
+        "obj",
+        "loc",
+        "npc",
+        "dbtable",
+        "dbrow",
+        "param",
+        "struct",
+        "enum",
+        "varp",
+        "varbit",
+        "varn",
+        "vars",
+        "inv",
+        "seq",
+        "spotanim",
+        "mesanim",
+        "idk",
+        "hunt",
+        "constant",
+        "if",
+        "flo",
+        "pack"
+      ]
+    }
+  ],
+  "metadata": {
+    "version": "0.1.0",
+    "license": "MIT",
+    "description": "Tree-sitter grammar for LostCity config files",
+    "links": {
+      "repository": "https://github.com/tree-sitter/tree-sitter-confscript"
+    }
+  },
+  "bindings": {
+    "c": true,
+    "go": true,
+    "node": true,
+    "python": true,
+    "rust": true,
+    "swift": true
+  }
+}
