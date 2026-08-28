@@ -125,6 +125,21 @@ impl MatchTypeId {
             MatchTypeId::Null => "NULL",
         }
     }
+
+    /// The match type one of those id strings names, if it names one.
+    ///
+    /// The reference has no such function: its match-type ids *are* strings,
+    /// so `completionByType` (`completetionCommon.ts:96-104`) can hand the
+    /// word before a `>` straight to `getAllWithPrefix`, and a word that names
+    /// no match type simply finds no trie. This port keys its tries by
+    /// [`MatchTypeId`], so the same word has to be resolved back to one; `None`
+    /// is that "finds no trie" case.
+    pub fn from_id(id: &str) -> Option<MatchTypeId> {
+        all_match_types()
+            .iter()
+            .map(|match_type| match_type.id)
+            .find(|candidate| candidate.as_str() == id)
+    }
 }
 
 impl std::fmt::Display for MatchTypeId {

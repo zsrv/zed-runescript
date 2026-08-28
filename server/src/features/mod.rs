@@ -11,10 +11,12 @@
 //! UTF-16 is carried out of the guard as a [`PendingLocations`] and converted
 //! afterwards. See that type for why.
 
+pub mod completion;
 pub mod definition;
 pub mod diagnostics;
 pub mod hover;
 pub mod references;
+pub mod signature;
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};

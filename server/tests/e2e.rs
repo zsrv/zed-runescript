@@ -517,3 +517,252 @@ fn wait_for_diagnostics(client: &mut Client, uri: &str) -> Option<Vec<serde_json
             .unwrap_or_default(),
     )
 }
+
+// ---------------------------------------------------------------------------
+// Task 9 — completion and signature help
+// ---------------------------------------------------------------------------
+
+const TYPING_RS2: &str = "[proc,typing]()\n~\n[\n";
+const CALL_RS2: &str = "[proc,caller]()\n~do_thing(1, 2);\nnoop_cmd();\n[proc,]\n";
+const TYPING_NPC: &str = "[goblin]\nname=Goblin\nattackanim=human_punch\natt\n";
+const TYPING_INV: &str = "[bank]\nstock1=\n";
+const SIGNATURE_INV: &str = "[vault]\nstock1=bones,\n";
+
+/// The fixture both Task 9 e2e tests index.
+fn task9_fixture() -> Fixture {
+    Fixture::new()
+        .file(
+            "engine.rs2",
+            "[command,inv_add](inv $inv, obj $obj, int $count)(int)\n[command,noop_cmd]()\n",
+        )
+        .file("script.pack", "0=inv_add\n1=noop_cmd\n")
+        .file("scripts/a.rs2", "[proc,do_thing](int $count)(int)\nreturn($count);\n")
+        .file("scripts/typing.rs2", TYPING_RS2)
+        .file("scripts/call.rs2", CALL_RS2)
+        .file("data/bones.obj", "[bones]\nname=Bones\n")
+        .file("data/obj.pack", "0=bones\n")
+        .file("data/goblin.npc", TYPING_NPC)
+        .file("data/npc.pack", "0=goblin\n")
+        .file("data/bank.inv", TYPING_INV)
+        .file("data/vault.inv", SIGNATURE_INV)
+        .file("data/inv.pack", "0=bank\n1=vault\n")
+        .file("defs.constant", "^max_hp = 99\n")
+        .build()
+}
+
+fn await_scan(client: &mut Client) {
+    client
+        .wait_for(Duration::from_secs(10), |msg| {
+            msg.pointer("/params/message")
+                .and_then(|m| m.as_str())
+                .is_some_and(|m| m.starts_with("workspace scan complete"))
+        })
+        .expect("the workspace scan must complete");
+}
+
+/// The UTF-16 position just after `needle` on `line`.
+fn position_after(text: &str, line: u32, needle: &str) -> serde_json::Value {
+    let line_text = text.lines().nth(line as usize).expect("line exists");
+    let byte = line_text.find(needle).expect("needle on that line") + needle.len();
+    serde_json::json!({
+        "line": line,
+        "character": line_text[..byte].encode_utf16().count(),
+    })
+}
+
+/// `textDocument/completion`, retried until the `didOpen` that made the
+/// document active has been processed.
+fn completion_labels(
+    client: &mut Client,
+    uri: &str,
+    position: serde_json::Value,
+    trigger: Option<&str>,
+) -> Vec<String> {
+    let context = match trigger {
+        Some(character) => serde_json::json!({ "triggerKind": 2, "triggerCharacter": character }),
+        None => serde_json::json!({ "triggerKind": 1 }),
+    };
+    for _ in 0..40 {
+        let result = client.request(
+            "textDocument/completion",
+            serde_json::json!({
+                "textDocument": { "uri": uri },
+                "position": position,
+                "context": context,
+            }),
+        );
+        let items = match &result {
+            serde_json::Value::Array(items) => items.clone(),
+            serde_json::Value::Object(map) => map
+                .get("items")
+                .and_then(|items| items.as_array())
+                .cloned()
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        if !items.is_empty() {
+            return items
+                .iter()
+                .filter_map(|item| item.get("label").and_then(|l| l.as_str()))
+                .map(str::to_string)
+                .collect();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("no completion items at {position} of {uri}");
+}
+
+/// `textDocument/signatureHelp`, retried the same way. Zed sends no context
+/// (Z§B), so neither does this.
+fn signature_at(client: &mut Client, uri: &str, position: serde_json::Value) -> serde_json::Value {
+    for _ in 0..40 {
+        let result = client.request(
+            "textDocument/signatureHelp",
+            serde_json::json!({
+                "textDocument": { "uri": uri },
+                "position": position,
+            }),
+        );
+        if !result.is_null() {
+            return result;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("no signature help at {position} of {uri}");
+}
+
+#[test]
+fn completion_over_the_wire() {
+    let fixture = task9_fixture();
+    let mut client = Client::spawn();
+    client.initialize(fixture.root());
+    await_scan(&mut client);
+
+    // `~` in a script offers every proc.
+    let typing = client.open(&fixture.path("scripts/typing.rs2"), TYPING_RS2, "runescript");
+    let labels = completion_labels(
+        &mut client,
+        &typing,
+        position_after(TYPING_RS2, 1, "~"),
+        Some("~"),
+    );
+    assert!(
+        labels.contains(&"do_thing".to_string()),
+        "`~` must offer the PROC trie: {labels:?}"
+    );
+
+    // `[` at the start of a script line offers the trigger names.
+    let labels = completion_labels(
+        &mut client,
+        &typing,
+        position_after(TYPING_RS2, 2, "["),
+        Some("["),
+    );
+    for expected in ["proc", "command", "opheld1"] {
+        assert!(
+            labels.contains(&expected.to_string()),
+            "`[` must offer the trigger names, missing {expected}: {labels:?}"
+        );
+    }
+    client.close(&typing);
+
+    // A partially typed config key offers every observed key.
+    let npc = client.open(&fixture.path("data/goblin.npc"), TYPING_NPC, "npcconfig");
+    let labels = completion_labels(&mut client, &npc, position_after(TYPING_NPC, 3, "att"), None);
+    assert!(
+        labels.contains(&"attackanim".to_string()),
+        "the CONFIG_KEY default offers the observed keys: {labels:?}"
+    );
+    client.close(&npc);
+
+    // `stock1=` in an inv takes an obj.
+    let inv = client.open(&fixture.path("data/bank.inv"), TYPING_INV, "invconfig");
+    let labels = completion_labels(
+        &mut client,
+        &inv,
+        position_after(TYPING_INV, 1, "stock1="),
+        Some("="),
+    );
+    assert!(
+        labels.contains(&"bones".to_string()),
+        "`stock1=` completes objs: {labels:?}"
+    );
+
+    let stderr = client.stderr();
+    assert!(!stderr.contains("panicked"), "server panicked:\n{stderr}");
+    client.shutdown();
+}
+
+#[test]
+fn signature_help_over_the_wire() {
+    let fixture = task9_fixture();
+    let mut client = Client::spawn();
+    client.initialize(fixture.root());
+    await_scan(&mut client);
+
+    let call = client.open(&fixture.path("scripts/call.rs2"), CALL_RS2, "runescript");
+
+    let help = signature_at(&mut client, &call, position_after(CALL_RS2, 1, "~do_thing("));
+    assert_eq!(
+        help.pointer("/signatures/0/label").and_then(|l| l.as_str()),
+        Some("do_thing(int $count): int"),
+        "{help}"
+    );
+    assert_eq!(
+        help.pointer("/signatures/0/activeParameter")
+            .and_then(|p| p.as_u64()),
+        Some(0),
+        "{help}"
+    );
+
+    let help = signature_at(&mut client, &call, position_after(CALL_RS2, 1, "~do_thing(1,"));
+    assert_eq!(
+        help.pointer("/signatures/0/activeParameter")
+            .and_then(|p| p.as_u64()),
+        Some(1),
+        "after a comma the next parameter is active: {help}"
+    );
+
+    let help = signature_at(&mut client, &call, position_after(CALL_RS2, 2, "noop_cmd("));
+    assert_eq!(
+        help.pointer("/signatures/0/label").and_then(|l| l.as_str()),
+        Some("COMMAND noop_cmd has no parameters, remove the parenthesis"),
+        "{help}"
+    );
+
+    let help = signature_at(&mut client, &call, position_after(CALL_RS2, 3, "[proc,"));
+    assert_eq!(
+        help.pointer("/signatures/0/label").and_then(|l| l.as_str()),
+        Some("script [proc,script_name]"),
+        "{help}"
+    );
+    client.close(&call);
+
+    // Config: the key's own signature, with numeric parameter offsets.
+    let inv = client.open(&fixture.path("data/vault.inv"), SIGNATURE_INV, "invconfig");
+    let help = signature_at(
+        &mut client,
+        &inv,
+        position_after(SIGNATURE_INV, 1, "stock1=bones,"),
+    );
+    assert_eq!(
+        help.pointer("/signatures/0/label").and_then(|l| l.as_str()),
+        Some("stock1=obj,int,int"),
+        "{help}"
+    );
+    assert_eq!(
+        help.pointer("/signatures/0/parameters/0/label"),
+        Some(&serde_json::json!([7, 10])),
+        "{help}"
+    );
+    assert_eq!(
+        help.pointer("/signatures/0/activeParameter")
+            .and_then(|p| p.as_u64()),
+        Some(1),
+        "{help}"
+    );
+
+    let stderr = client.stderr();
+    assert!(!stderr.contains("panicked"), "server panicked:\n{stderr}");
+    client.shutdown();
+}

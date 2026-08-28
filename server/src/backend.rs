@@ -400,6 +400,37 @@ impl LanguageServer for Backend {
         Ok(Some(pending.resolve()))
     }
 
+    /// The completion providers — V§6.
+    ///
+    /// Zed does send a `context` (`crates/editor/src/completions.rs:529-534`),
+    /// but the plan requires this to work without one: an absent context
+    /// becomes [`features::completion::Trigger::Unknown`], which infers the
+    /// trigger from the character before the cursor.
+    ///
+    /// Every position and text edit is converted inside the closure, against
+    /// the request's own open buffer — no file is read under the guard.
+    async fn completion(&self, params: CompletionParams) -> Result<Option<CompletionResponse>> {
+        let position = params.text_document_position;
+        let uri = position.text_document.uri;
+        let at = position.position;
+        let trigger = features::completion::Trigger::from_context(params.context.as_ref());
+        let items = self
+            .read_world(move |world| features::completion::completion(world, &uri, at, trigger))
+            .await;
+        Ok((!items.is_empty()).then_some(CompletionResponse::Array(items)))
+    }
+
+    /// The signature-help providers — V§7. Zed sends no `context` (Z§B), and
+    /// neither reference provider reads one.
+    async fn signature_help(&self, params: SignatureHelpParams) -> Result<Option<SignatureHelp>> {
+        let position = params.text_document_position_params;
+        let uri = position.text_document.uri;
+        let at = position.position;
+        Ok(self
+            .read_world(move |world| features::signature::signature_help(world, &uri, at))
+            .await)
+    }
+
     async fn did_open(&self, params: DidOpenTextDocumentParams) {
         let doc = params.text_document;
         self.world

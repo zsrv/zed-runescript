@@ -401,6 +401,63 @@ pub fn single_word_match(
     match_word(ctx, request.path, engine, request.declarations_only, &env)
 }
 
+/// The arguments of the `getConfigLineMatch` call in
+/// `configSignatureHelpProvider.ts:26-31`.
+pub struct ConfigLine<'a> {
+    pub path: &'a Path,
+    /// The line as the document holds it — what the reference passes as
+    /// `context.line.text` (`:31`).
+    pub line: &'a str,
+    /// The line the words are parsed from: the same line with the `"temp"`
+    /// sentinel spliced in at the cursor (`:27`).
+    pub parsed_line: &'a str,
+    pub line_num: u32,
+    /// The byte column of the cursor, into **both** lines (the splice is at
+    /// the cursor, so every column up to it is unchanged).
+    pub column: u32,
+    /// The tokenizer state at the end of the previous line.
+    pub start_state: &'a ParserState,
+}
+
+/// `getConfigLineMatch(buildMatchContext(…))` —
+/// `configSignatureHelpProvider.ts:26-32`, the shape of the config line the
+/// cursor is on.
+///
+/// Nothing is recorded: like [`single_word_match`] this resolves a line the
+/// caches were not built from. The quirk of passing the *unspliced* line as
+/// the context's line text while the words come from the spliced one is the
+/// reference's, and is preserved — `getConfigLineMatch` reads `nextChar` off
+/// that text (`configMatcher.ts:18`), so with the sentinel in place a `key=`
+/// at the cursor would stop looking like one.
+pub fn config_line_data(
+    request: ConfigLine<'_>,
+    caches: &Caches,
+    project: &ProjectFiles,
+    exceptions: &ExceptionTrie,
+) -> Option<ConfigLineData> {
+    let file = FileInfo::from_path(request.path);
+    let mode = file.kind().map_or(Mode::Config, Mode::for_kind);
+    let words = parse_line_with_state_snapshot(
+        request.parsed_line,
+        request.line_num,
+        mode,
+        request.start_state,
+        exceptions,
+    );
+    let word_index = words
+        .iter()
+        .position(|word| request.column >= word.start && request.column <= word.end)?;
+
+    let mut ctx = Ctx::new(&file, request.line, request.line_num, &words, word_index);
+    let env = Env {
+        identifiers: &caches.identifiers,
+        path: request.path,
+        active: &caches.active,
+        project,
+    };
+    matchers::get_config_line_match(&mut ctx, &env)
+}
+
 /// `matchWord` — `matchingEngine.ts:149-164`.
 fn match_word(
     mut ctx: Ctx<'_>,
