@@ -1,0 +1,17 @@
+//! RuneScript language server.
+//!
+//! The binary in `main.rs` is a thin shell around this library so that the
+//! modules below form a real, testable public API rather than a pile of
+//! `dead_code`-suppressed internals.
+
+pub mod backend;
+pub mod config;
+pub mod filetype;
+pub mod grammars;
+pub mod text;
+
+/// The name this server reports in `InitializeResult.serverInfo`.
+pub const SERVER_NAME: &str = "runescript-language-server";
+
+/// The version this server reports in `InitializeResult.serverInfo`.
+pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");

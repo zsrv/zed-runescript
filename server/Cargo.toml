@@ -1,0 +1,23 @@
+[package]
+name = "runescript-language-server"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace]
+
+[dependencies]
+tower-lsp = "0.20"
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1"
+tree-sitter = "0.24"
+tree-sitter-language = "0.1"
+tree-sitter-runescript = { git = "https://github.com/LostCityRS/tree-sitter-runescript", rev = "cf85bbd5da0c5ad243301d889c7f84d790a4cae4" }
+
+[build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+tempfile = "3"
