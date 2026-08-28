@@ -1,0 +1,11 @@
+id = "runescript"
+name = "RuneScript"
+version = "0.1.0"
+schema_version = 1
+authors = ["LostCityRS"]
+description = "RuneScript and LostCity config file support."
+repository = "https://github.com/LostCityRS/zed-runescript"
+
+[grammars.runescript]
+repository = "https://github.com/LostCityRS/tree-sitter-runescript"
+commit = "cf85bbd5da0c5ad243301d889c7f84d790a4cae4"
