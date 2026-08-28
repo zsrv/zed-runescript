@@ -70,6 +70,17 @@ impl FileInfo {
     pub fn is_rs2_family(&self) -> bool {
         self.kind().is_some_and(|kind| kind.is_rs2_family())
     }
+
+    /// Whether this file is one of the `key=value` config types — the
+    /// reference's `language.endsWith('config') || language === 'interface'`
+    /// (`core/providers.ts:51-65`).
+    ///
+    /// **Not the complement of [`FileInfo::is_rs2_family`].** `.constant`,
+    /// `.pack`, `.order`, `.opt` and `.jm2` are in neither family, and the
+    /// reference registers no completion or signature-help provider for them.
+    pub fn is_config_family(&self) -> bool {
+        self.kind().is_some_and(|kind| kind.is_config_family())
+    }
 }
 
 /// `context.line` — `src/types.ts:83`.

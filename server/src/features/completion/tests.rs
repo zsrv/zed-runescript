@@ -511,6 +511,44 @@ fn a_config_comma_completes_the_next_parameter() {
     );
 }
 
+/// The families do not partition the file kinds: `.constant`, `.pack`,
+/// `.order`, `.opt` and `.jm2` are in neither, and the reference registers a
+/// completion provider for neither (`core/providers.ts:60-65` — `*config`,
+/// `interface` and `runescript` only). They must not fall through to the
+/// config provider, which would offer the whole observed-key set.
+#[test]
+fn a_file_in_neither_family_completes_nothing() {
+    let fixture = Fixture::build();
+
+    let text = "^max_hp = 99\natt\n";
+    let world = fixture.typing("defs.constant", text);
+    let items = completion(
+        &world,
+        &fixture.url("defs.constant"),
+        after(text, 1, "att"),
+        Trigger::Invoked,
+    );
+    assert!(
+        items.is_empty(),
+        "a .constant file has no completion provider: {:?}",
+        labels(&items)
+    );
+
+    let text = "0=inv_add\nno\n";
+    let world = fixture.typing("script.pack", text);
+    let items = completion(
+        &world,
+        &fixture.url("script.pack"),
+        after(text, 1, "no"),
+        Trigger::Invoked,
+    );
+    assert!(
+        items.is_empty(),
+        "a .pack file has no completion provider: {:?}",
+        labels(&items)
+    );
+}
+
 #[test]
 fn a_document_the_client_never_opened_completes_nothing() {
     let fixture = Fixture::build();

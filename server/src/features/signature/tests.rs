@@ -208,6 +208,24 @@ fn a_vararg_config_key_substitutes_its_first_parameter_name() {
     assert_eq!(active(&help), Some(1));
 }
 
+/// As for completion: a file in neither family gets neither provider
+/// (`core/providers.ts:51-57`). `category=` is a *static* config key, which
+/// applies in every file type, so without the guard a `.constant` file would
+/// be handed a config signature.
+#[test]
+fn a_file_in_neither_family_has_no_signature() {
+    let fixture = Fixture::build();
+    let text = "^max_hp = 99\ncategory=\n";
+    let world = fixture.typing("defs.constant", text);
+
+    assert!(signature_help(
+        &world,
+        &fixture.url("defs.constant"),
+        after(text, 1, "category=")
+    )
+    .is_none());
+}
+
 #[test]
 fn a_document_the_client_never_opened_has_no_signature() {
     let fixture = Fixture::build();

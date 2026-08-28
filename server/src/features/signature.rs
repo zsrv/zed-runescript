@@ -30,11 +30,18 @@ use super::Request;
 pub fn signature_help(world: &World, uri: &Url, position: Position) -> Option<SignatureHelp> {
     let request = super::request(world, uri, position)?;
     let file = FileInfo::from_path(&request.path);
+    // Three-way, for the reason given in [`super::completion::completion`]:
+    // the families do not partition the file kinds, and the reference
+    // registers a signature-help provider only for `*config`, `interface` and
+    // `runescript` (`core/providers.ts:51-57`). A static config key such as
+    // `category=` applies in *every* file type, so a `.constant` file would
+    // otherwise be handed a config signature.
     if file.is_rs2_family() {
-        script_trigger_help(&request)
-            .or_else(|| parameters_help(world, uri, &request, &file))
-    } else {
+        script_trigger_help(&request).or_else(|| parameters_help(world, uri, &request, &file))
+    } else if file.is_config_family() {
         config_help(world, uri, &request)
+    } else {
+        None
     }
 }
 

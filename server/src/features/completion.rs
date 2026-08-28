@@ -140,10 +140,18 @@ pub fn completion(
         col: request.col,
         text: request.doc.line(request.line),
     };
+    // Three-way, because the two families do not partition the file kinds:
+    // `.constant`, `.pack`, `.order`, `.opt` and `.jm2` are in neither, and
+    // the reference registers a completion provider for neither of them
+    // (`core/providers.ts:60-65`). They pass the feature gate — a `.pack` file
+    // needs no pack file of its own — so without this they would fall into the
+    // config provider and be offered the whole observed-config-key set.
     if cx.file.is_rs2_family() {
         runescript(&cx, trigger)
-    } else {
+    } else if cx.file.is_config_family() {
         config(&cx, trigger)
+    } else {
+        Vec::new()
     }
 }
 
