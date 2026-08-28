@@ -1,0 +1,42 @@
+Vendored from: https://github.com/LostCityRS/tree-sitter-runescript
+Revision:      cf85bbd5da0c5ad243301d889c7f84d790a4cae4
+License:       MIT (per the upstream Cargo.toml)
+
+Copied files (verbatim, byte-identical to the revision above -- do not edit,
+do not add header comments):
+
+    src/scanner.c                 <- src/scanner.c
+    src/tree_sitter/parser.h      <- src/tree_sitter/parser.h
+    src/tree_sitter/alloc.h       <- src/tree_sitter/alloc.h
+    src/tree_sitter/array.h       <- src/tree_sitter/array.h
+
+Why these are vendored
+----------------------
+The revision above ships an external scanner at src/scanner.c, but its
+bindings/rust/build.rs still has the scanner block commented out. The published
+Rust crate therefore compiles src/parser.c alone and leaves every
+
+    tree_sitter_runescript_external_scanner_create
+    tree_sitter_runescript_external_scanner_destroy
+    tree_sitter_runescript_external_scanner_scan
+    tree_sitter_runescript_external_scanner_serialize
+    tree_sitter_runescript_external_scanner_deserialize
+
+symbol undefined, so anything that actually references the grammar fails to
+link. This revision is also upstream HEAD, so there is no newer revision to
+move to.
+
+server/Cargo.toml keeps the git dependency on the revision above for src/parser.c
+and the Rust API; server/build.rs additionally compiles src/scanner.c from this
+directory as the library "tree-sitter-runescript-scanner". The three
+tree_sitter/*.h headers are only here so that scanner.c compiles against the
+headers of its own grammar revision; they are byte-identical to the copies
+committed under tree-sitter-confscript/src/tree_sitter/.
+
+Maintenance
+-----------
+* If the pinned revision in server/Cargo.toml (and extension.toml) changes,
+  re-copy all four files from the new revision and update the Revision line
+  above.
+* If upstream fixes bindings/rust/build.rs to compile scanner.c, delete this
+  entire directory and the third compile_grammar(...) call in server/build.rs.
