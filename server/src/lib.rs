@@ -7,6 +7,7 @@
 pub mod backend;
 pub mod cache;
 pub mod config;
+pub mod features;
 pub mod filetype;
 pub mod gating;
 pub mod grammars;

@@ -147,6 +147,20 @@ pub trait RebuildObserver: Send + Sync {
     fn on_declaration_removed(&self, _key: &IdentifierKey) {}
 }
 
+/// The published diagnostics, as far as the *features* need to see them —
+/// `getFileDiagnostics` (`src/core/diagnostics.ts`).
+///
+/// Hover's first bail-out is "a diagnostic already covers this position, so
+/// let the client show that instead" (`hoverProvider.ts:50-53`). The store
+/// itself is Task 8's; this is the seam it plugs into, and until it does
+/// [`World::diagnostic_at`] answers `false` and nothing is suppressed.
+pub trait DiagnosticsStore: Send + Sync {
+    /// Whether any diagnostic published for `path` covers `(line, col)` —
+    /// `diagnostics.find(d => d.range.contains(position))`. `col` is a byte
+    /// offset, like every column inside this server.
+    fn covers(&self, path: &Path, line: u32, col: u32) -> bool;
+}
+
 /// The `handleFileUpdate` diff — `diagnostics.ts:102-116`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FileUpdate {
@@ -215,6 +229,8 @@ pub struct World {
     pub scanned: bool,
     /// The diagnostics hook Task 8 installs.
     pub observer: Option<Arc<dyn RebuildObserver>>,
+    /// The diagnostics store Task 8 installs; see [`DiagnosticsStore`].
+    pub diagnostics: Option<Arc<dyn DiagnosticsStore>>,
 }
 
 impl Default for World {
@@ -229,6 +245,7 @@ impl Default for World {
             active_document: None,
             scanned: false,
             observer: None,
+            diagnostics: None,
         }
     }
 }
@@ -268,6 +285,14 @@ impl World {
             .and_then(|ext| ext.to_str())
             .unwrap_or_default();
         advanced_features_enabled_for_type(file_type, &self.project_files, self.in_workspace(path))
+    }
+
+    /// `getFileDiagnostics(uri).find(d => d.range.contains(position))` —
+    /// `hoverProvider.ts:50-53`, against whatever store Task 8 installed.
+    pub fn diagnostic_at(&self, path: &Path, line: u32, col: u32) -> bool {
+        self.diagnostics
+            .as_ref()
+            .is_some_and(|store| store.covers(path, line, col))
     }
 
     /// The text of a file: the open buffer if there is one, the file on disk

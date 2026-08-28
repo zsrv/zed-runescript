@@ -19,6 +19,7 @@ use tower_lsp::lsp_types::*;
 use tower_lsp::{Client, LanguageServer};
 
 use crate::config::Settings;
+use crate::features;
 use crate::filetype::FileKind;
 use crate::scan::{self, World, DEBOUNCE_MS};
 use crate::{SERVER_NAME, SERVER_VERSION};
@@ -96,6 +97,31 @@ impl Backend {
         .unwrap_or_default()
     }
 
+    /// Run one read-only request against the world.
+    ///
+    /// The two rules this exists to enforce, both of them the controller's
+    /// (Task 6 ruling):
+    ///
+    /// * **the read lock is taken and released inside the closure, and nothing
+    ///   is awaited while it is held** — a handler that awaited under the lock
+    ///   could hold off the workspace scan's write lock indefinitely;
+    /// * **the wait happens on a blocking thread**, not on the async executor.
+    ///   A request that arrives mid-scan finds the write lock held for as long
+    ///   as the scan runs; `tokio::sync::RwLock` hands the lock on in order, so
+    ///   the request is *delayed* by exactly the rest of the scan and then
+    ///   proceeds. There is no path back into the lock from inside the closure,
+    ///   so there is nothing to deadlock against, and tower-lsp's four handler
+    ///   slots are the only thing a long scan can occupy.
+    async fn read_world<T, F>(&self, f: F) -> T
+    where
+        F: FnOnce(&World) -> T + Send + 'static,
+        T: Default + Send + 'static,
+    {
+        let world = Arc::clone(&self.world);
+        tokio::task::spawn_blocking(move || f(&world.blocking_read()))
+            .await
+            .unwrap_or_default()
+    }
 }
 
 /// The `didChangeWatchedFiles` registration — V§2.5 loose ends, Z§B.
@@ -297,6 +323,40 @@ impl LanguageServer for Backend {
 
     async fn shutdown(&self) -> Result<()> {
         Ok(())
+    }
+
+    async fn hover(&self, params: HoverParams) -> Result<Option<Hover>> {
+        let position = params.text_document_position_params;
+        let uri = position.text_document.uri;
+        let at = position.position;
+        Ok(self
+            .read_world(move |world| features::hover::hover(world, &uri, at))
+            .await)
+    }
+
+    async fn goto_definition(
+        &self,
+        params: GotoDefinitionParams,
+    ) -> Result<Option<GotoDefinitionResponse>> {
+        let position = params.text_document_position_params;
+        let uri = position.text_document.uri;
+        let at = position.position;
+        Ok(self
+            .read_world(move |world| features::definition::definition(world, &uri, at))
+            .await
+            .map(GotoDefinitionResponse::Scalar))
+    }
+
+    async fn references(&self, params: ReferenceParams) -> Result<Option<Vec<Location>>> {
+        let uri = params.text_document_position.text_document.uri;
+        let at = params.text_document_position.position;
+        let include_declaration = params.context.include_declaration;
+        Ok(Some(
+            self.read_world(move |world| {
+                features::references::references(world, &uri, at, include_declaration)
+            })
+            .await,
+        ))
     }
 
     async fn did_open(&self, params: DidOpenTextDocumentParams) {
@@ -614,6 +674,84 @@ mod tests {
         assert!(is_git_head(Path::new("/w/project/nested/.git/HEAD")));
         assert!(!is_git_head(Path::new("/w/project/.git/index")));
         assert!(!is_git_head(Path::new("/w/project/HEAD")));
+    }
+
+    /// A request that arrives while something holds the world's **write**
+    /// lock — the workspace scan, a rebuild — must be delayed by exactly that
+    /// and then answered. Never starved, never deadlocked.
+    ///
+    /// `read_world` is what makes that true: the wait happens on a blocking
+    /// thread, the read guard is taken and dropped inside the closure, and
+    /// nothing is awaited while it is held.
+    #[tokio::test]
+    async fn a_request_waits_out_a_write_lock_and_is_still_answered() {
+        let dir = tempfile::Builder::new()
+            .prefix("runescript-lock-")
+            .tempdir()
+            .expect("tempdir");
+        let write = |rel: &str, text: &str| {
+            let path = dir.path().join(rel);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            std::fs::write(&path, text).expect("write");
+            path
+        };
+        write(
+            "engine.rs2",
+            "[command,inv_add](inv $inv, obj $obj, int $count)(int)\n",
+        );
+        write("script.pack", "0=inv_add\n");
+        write(
+            "scripts/a.rs2",
+            "[proc,a_proc](int $count)(int)\nreturn($count);\n",
+        );
+        let b = write(
+            "scripts/b.rs2",
+            "[proc,b_proc](int $n)(int)\nreturn(~a_proc($n));\n",
+        );
+
+        let (service, _socket) = tower_lsp::LspService::new(Backend::new);
+        let backend = service.inner();
+        {
+            let mut world = backend.world.write().await;
+            world.roots = vec![dir.path().to_path_buf()];
+            let roots = world.roots.clone();
+            scan::full_scan_roots(&roots, &mut world);
+            scan::open_document(&b, &mut world);
+        }
+
+        // Stand in for a scan: the write lock, held for 300ms on a blocking
+        // thread, exactly as `scan_workspace` holds it.
+        let world = Arc::clone(&backend.world);
+        let holder = tokio::task::spawn_blocking(move || {
+            let _guard = world.blocking_write();
+            std::thread::sleep(Duration::from_millis(300));
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let started = std::time::Instant::now();
+        let hover = backend
+            .hover(HoverParams {
+                text_document_position_params: TextDocumentPositionParams {
+                    text_document: TextDocumentIdentifier {
+                        uri: Url::from_file_path(&b).expect("absolute"),
+                    },
+                    position: Position {
+                        line: 1,
+                        character: 9,
+                    },
+                },
+                work_done_progress_params: WorkDoneProgressParams::default(),
+            })
+            .await
+            .expect("hover must not fail");
+        let waited = started.elapsed();
+
+        assert!(hover.is_some(), "the request must be answered, not dropped");
+        assert!(
+            waited >= Duration::from_millis(150),
+            "the request must have queued behind the write lock, waited {waited:?}"
+        );
+        holder.await.expect("the write-lock holder finished");
     }
 
     #[test]
