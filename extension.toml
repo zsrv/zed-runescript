@@ -10,3 +10,8 @@ snippets = ["./snippets/runescript.json"]
 [grammars.runescript]
 repository = "https://github.com/LostCityRS/tree-sitter-runescript"
 commit = "cf85bbd5da0c5ad243301d889c7f84d790a4cae4"
+
+[grammars.confscript]
+repository = "https://github.com/zsrv/zed-runescript"
+commit = "a4501d063c60a1db977b18d1b46115381267ad50"
+path = "tree-sitter-confscript"

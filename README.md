@@ -20,13 +20,26 @@ A [Zed](https://zed.dev) extension providing language support for **RuneScript**
   `chatplayer`, `mes`, `mesbox`, `objbox`), multi-option menus (`multi2`…`multi5` and
   their `_header` variants), `proc` / `label` scaffolds (with and without params), a
   drop-table skeleton (`drop`) and `givexp`.
+- **A second language, "RuneScript Config"**, for the LostCity config formats. It is
+  driven by `confscript`, a small tree-sitter grammar authored in this repository
+  (`tree-sitter-confscript/`), which covers `[section]` headers,
+  `key=value,value,…` properties and `//` / `/* */` comments. Values are classified in
+  the highlight queries rather than the grammar: numbers (`2000`, `-1`, `0x8256`),
+  measurements (`2lb`), underscore coordinates (`0_50_50_12`), booleans
+  (`yes`/`no`/`true`/`false`) and `^constant` references. Section headers appear in the
+  outline view, and `[`/`]` auto-close and match. Registered suffixes:
 
-Note that `.cs2`, `.ls2`, `.ss2` and `.gs2` get full highlighting here — in the VS Code
-extension those suffixes were registered but had no grammar attached.
+  `.obj` `.loc` `.npc` `.dbtable` `.dbrow` `.param` `.struct` `.enum` `.varp`
+  `.varbit` `.varn` `.vars` `.inv` `.seq` `.spotanim` `.mesanim` `.idk` `.hunt`
+  `.constant` `.if` `.flo` `.pack`
 
-Highlighting for the LostCity **config** file formats (`.obj`, `.loc`, `.npc`, `.enum`,
-`.varp`, …) is not part of this release; it is added in a later change together with a
-dedicated `confscript` grammar. This README will be extended when that lands.
+  One grammar plus query-level classification stands in for the ~19 near-identical
+  TextMate grammars the VS Code extension shipped.
+
+The RuneScript tree-sitter grammar was written for `.rs2` and `.cs2`. `.ls2`, `.ss2`
+and `.gs2` belong to the same syntax family and are highlighted with the same grammar,
+so coverage of anything specific to those dialects is not guaranteed — but in the VS
+Code extension those suffixes were registered with no grammar attached at all.
 
 ## Installing as a dev extension
 
@@ -44,6 +57,29 @@ so there is nothing to build by hand and no toolchain to install.
 
 To pick up changes to the query files, reload the dev extension from the Extensions
 page (or restart Zed).
+
+### Publishing note
+
+`extension.toml` currently points `[grammars.confscript].repository` at a local
+`file:///…` URL for this clone, because the `confscript` grammar lives inside this
+repository and Zed resolves every grammar by `repository` + `commit`. That works for a
+dev extension on this machine only.
+
+Before publishing to the Zed extension registry, push this repository (or the grammar
+on its own) to GitHub and change `[grammars.confscript]` to the public URL together
+with the commit that contains `tree-sitter-confscript/src/`:
+
+```toml
+[grammars.confscript]
+repository = "https://github.com/LostCityRS/zed-runescript"
+commit = "<sha of the pushed commit containing tree-sitter-confscript/src>"
+path = "tree-sitter-confscript"
+```
+
+Whenever `tree-sitter-confscript/grammar.js` changes, re-run
+`npx tree-sitter-cli@0.24.7 generate` in `tree-sitter-confscript/`, commit the
+regenerated `src/`, and bump that `commit` — Zed compiles the committed `src/parser.c`
+and never runs `generate` itself.
 
 ## Differences from the VS Code extension
 
