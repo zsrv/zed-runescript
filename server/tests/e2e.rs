@@ -1067,3 +1067,160 @@ fn map_code_lens_command_and_hover_over_the_wire() {
     assert!(!stderr.contains("panicked"), "server panicked:\n{stderr}");
     client.shutdown();
 }
+
+// ---------------------------------------------------------------------------
+// Task 12 — colours, inlay hints, semantic tokens
+// ---------------------------------------------------------------------------
+
+const SHOP_INV: &str = "\
+[shop_inv]
+stock1=bronze_axe,10,50
+recol1s=8256
+";
+
+/// Colours and inlay hints over the wire, on the one file that carries both:
+/// an `.inv` is a config kind, so it takes the recolour provider, and its
+/// `stock1=` line is an `invManager` decoration.
+#[test]
+fn colours_and_inlay_hints_over_the_wire() {
+    let fixture = Fixture::new()
+        .file("data/shop.inv", SHOP_INV)
+        .file("data/inv.pack", "0=shop_inv\n")
+        .build();
+    let mut client = Client::spawn();
+    client.initialize(fixture.root());
+    await_scan(&mut client);
+    let uri = client.open(&fixture.path("data/shop.inv"), SHOP_INV, "invconfig");
+
+    let colors = client.request(
+        "textDocument/documentColor",
+        serde_json::json!({ "textDocument": { "uri": uri } }),
+    );
+    assert_eq!(
+        colors,
+        serde_json::json!([{
+            "range": {
+                "start": { "line": 2, "character": 8 },
+                "end": { "line": 2, "character": 12 },
+            },
+            "color": { "red": 8.0f32 / 31.0, "green": 2.0f32 / 31.0, "blue": 0.0, "alpha": 1.0 },
+        }]),
+        "8256 is RGB555 (8, 2, 0)"
+    );
+
+    let presentations = client.request(
+        "textDocument/colorPresentation",
+        serde_json::json!({
+            "textDocument": { "uri": uri },
+            "color": colors[0]["color"],
+            "range": colors[0]["range"],
+        }),
+    );
+    assert_eq!(
+        presentations,
+        serde_json::json!([{
+            "label": "Model Recolor",
+            "textEdit": { "range": colors[0]["range"], "newText": "8256" },
+        }]),
+        "the value round-trips through the picker"
+    );
+
+    let hints = client.request(
+        "textDocument/inlayHint",
+        serde_json::json!({
+            "textDocument": { "uri": uri },
+            "range": {
+                "start": { "line": 0, "character": 0 },
+                "end": { "line": 3, "character": 0 },
+            },
+        }),
+    );
+    assert_eq!(
+        hints,
+        serde_json::json!([{
+            "position": { "line": 1, "character": 23 },
+            "label": "  quantity: 10, restockrate: 50 ticks (30 seconds)",
+            "paddingLeft": true,
+        }]),
+        "one end-of-line hint, padded from the text"
+    );
+
+    let stderr = client.stderr();
+    assert!(!stderr.contains("panicked"), "server panicked:\n{stderr}");
+    client.shutdown();
+}
+
+/// `semanticTokens/full` then `full/delta`, including the legend the client
+/// has to decode them with.
+#[test]
+fn semantic_tokens_full_then_delta_over_the_wire() {
+    const TREES_LOC: &str = "[oak_tree]\nname=Oak tree\n";
+    let fixture = Fixture::new()
+        .file("data/trees.loc", TREES_LOC)
+        .file("data/loc.pack", "0=oak_tree\n")
+        .build();
+    let mut client = Client::spawn();
+    let caps = client.initialize(fixture.root());
+    let legend = caps
+        .pointer("/capabilities/semanticTokensProvider/legend/tokenTypes")
+        .and_then(|t| t.as_array())
+        .unwrap_or_else(|| panic!("no semantic tokens legend: {caps}"));
+    assert_eq!(legend.len(), 22, "{legend:?}");
+    assert_eq!(legend[0].as_str(), Some("namespace"));
+    assert_eq!(legend[12].as_str(), Some("function"));
+    assert_eq!(
+        caps.pointer("/capabilities/semanticTokensProvider/full/delta"),
+        Some(&serde_json::Value::Bool(true)),
+        "{caps}"
+    );
+
+    await_scan(&mut client);
+    let uri = client.open(&fixture.path("data/trees.loc"), TREES_LOC, "locconfig");
+
+    let full = client.request(
+        "textDocument/semanticTokens/full",
+        serde_json::json!({ "textDocument": { "uri": uri } }),
+    );
+    assert_eq!(
+        full.get("data"),
+        Some(&serde_json::json!([0, 1, 8, 12, 0])),
+        "`oak_tree` as a function token — LOC's declaration override: {full}"
+    );
+    let result_id = full
+        .get("resultId")
+        .and_then(|id| id.as_str())
+        .unwrap_or_else(|| panic!("a full response must carry a resultId: {full}"))
+        .to_string();
+
+    // Nothing changed, so the delta is empty rather than a repeat of the data.
+    let delta = client.request(
+        "textDocument/semanticTokens/full/delta",
+        serde_json::json!({
+            "textDocument": { "uri": uri },
+            "previousResultId": result_id,
+        }),
+    );
+    assert_eq!(
+        delta.get("edits"),
+        Some(&serde_json::json!([])),
+        "an unchanged document produces no edits: {delta}"
+    );
+
+    // A result id this server never handed out falls back to the full answer.
+    let stale = client.request(
+        "textDocument/semanticTokens/full/delta",
+        serde_json::json!({
+            "textDocument": { "uri": uri },
+            "previousResultId": "not-a-result-id",
+        }),
+    );
+    assert_eq!(
+        stale.get("data"),
+        Some(&serde_json::json!([0, 1, 8, 12, 0])),
+        "{stale}"
+    );
+
+    let stderr = client.stderr();
+    assert!(!stderr.contains("panicked"), "server panicked:\n{stderr}");
+    client.shutdown();
+}

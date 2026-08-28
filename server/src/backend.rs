@@ -63,6 +63,11 @@ pub struct Backend {
     /// re-parse, accumulated across the debounce window and consumed when it
     /// fires.
     map_edits: Arc<Mutex<HashMap<Url, (u32, u32)>>>,
+    /// The last semantic-token response sent for each document, so
+    /// `semanticTokens/full/delta` has something to diff against. It lives
+    /// outside the world because it is a record of what went *out*, not of
+    /// what the workspace contains, and it must survive a rebuild untouched.
+    tokens: Arc<features::semantic::TokenCache>,
 }
 
 impl Backend {
@@ -72,6 +77,7 @@ impl Backend {
             world: Arc::new(RwLock::new(World::new())),
             debounced: Arc::new(Mutex::new(HashMap::new())),
             map_edits: Arc::new(Mutex::new(HashMap::new())),
+            tokens: Arc::new(features::semantic::TokenCache::new()),
         }
     }
 
@@ -321,9 +327,9 @@ fn is_git_head(path: &Path) -> bool {
 
 /// Everything this server tells the client it can do.
 ///
-/// Deliberately absent (later tasks add them, and advertising a capability we
-/// cannot yet serve is worse than staying quiet): `semanticTokensProvider`
-/// (needs the Task 12 legend).
+/// Nothing is deliberately absent any more: Task 12 added the last of them,
+/// `semanticTokensProvider`, whose legend could not be advertised before the
+/// provider that fills it existed.
 ///
 /// `codeLensProvider` and `executeCommandProvider` arrived together in Task 11
 /// and are inseparable: a lens carries a `Command`, and Zed will only execute
@@ -356,6 +362,19 @@ pub fn server_capabilities() -> ServerCapabilities {
         }),
         inlay_hint_provider: Some(OneOf::Left(true)),
         color_provider: Some(ColorProviderCapability::Simple(true)),
+        // `full` **and** `full/delta`; no `range` provider, because the
+        // reference has no range-restricted variant and computing one would
+        // mean re-deriving the relative encoding from a partial token list.
+        // `SemanticTokensOptions` rather than the registration form: this
+        // server registers statically (Z§B).
+        semantic_tokens_provider: Some(
+            SemanticTokensServerCapabilities::SemanticTokensOptions(SemanticTokensOptions {
+                work_done_progress_options: WorkDoneProgressOptions::default(),
+                legend: features::semantic::legend(),
+                range: None,
+                full: Some(SemanticTokensFullOptions::Delta { delta: Some(true) }),
+            }),
+        ),
         // `resolve_provider` is omitted rather than `Some(false)`: every lens
         // is complete when it is sent, and Zed reads `false` as unsupported.
         code_lens_provider: Some(CodeLensOptions {
@@ -550,6 +569,107 @@ impl LanguageServer for Backend {
         Ok(self
             .read_world(move |world| features::signature::signature_help(world, &uri, at))
             .await)
+    }
+
+    /// `textDocument/inlayHint` — the five decoration managers of V§10 plus
+    /// the `.jm2` annotations of V§13.
+    async fn inlay_hint(&self, params: InlayHintParams) -> Result<Option<Vec<InlayHint>>> {
+        let uri = params.text_document.uri;
+        let range = params.range;
+        let hints = self
+            .read_world(move |world| features::inlay::inlay_hints(world, &uri, range))
+            .await;
+        Ok(Some(hints))
+    }
+
+    /// `textDocument/documentColor` — V§11. Zed renders these as inline
+    /// swatches.
+    async fn document_color(&self, params: DocumentColorParams) -> Result<Vec<ColorInformation>> {
+        let uri = params.text_document.uri;
+        Ok(self
+            .read_world(move |world| {
+                let Ok(path) = uri.to_file_path() else {
+                    return Vec::new();
+                };
+                let Some(kind) = FileKind::from_path(&path) else {
+                    return Vec::new();
+                };
+                // The open buffer only: a colour is a decoration of what the
+                // user is looking at, and reading the file here would put IO
+                // inside the world's read guard.
+                let Some(doc) = world.docs.borrow(&uri) else {
+                    return Vec::new();
+                };
+                features::colors::document_colors(kind, &doc.text)
+            })
+            .await)
+    }
+
+    /// `textDocument/colorPresentation` — V§11.
+    ///
+    /// Zed has no UI that sends this yet, so it is unreachable there today;
+    /// it is implemented because the request is half of the colour protocol
+    /// and a client that grows the UI must find a server that answers.
+    ///
+    /// No world state is involved — the codec is a pure function of the file
+    /// kind — so this does not take the read lock at all.
+    async fn color_presentation(
+        &self,
+        params: ColorPresentationParams,
+    ) -> Result<Vec<ColorPresentation>> {
+        let Ok(path) = params.text_document.uri.to_file_path() else {
+            return Ok(Vec::new());
+        };
+        let Some(kind) = FileKind::from_path(&path) else {
+            return Ok(Vec::new());
+        };
+        Ok(features::colors::color_presentations(
+            kind,
+            params.color,
+            params.range,
+        ))
+    }
+
+    /// `textDocument/semanticTokens/full` — V§3.2, V§12.
+    async fn semantic_tokens_full(
+        &self,
+        params: SemanticTokensParams,
+    ) -> Result<Option<SemanticTokensResult>> {
+        let uri = params.text_document.uri;
+        let held = uri.clone();
+        let tokens = self
+            .read_world(move |world| features::semantic::semantic_tokens(world, &held))
+            .await;
+        Ok(Some(SemanticTokensResult::Tokens(
+            self.tokens.full(&uri, tokens),
+        )))
+    }
+
+    /// `textDocument/semanticTokens/full/delta`.
+    ///
+    /// The tokens are recomputed either way — they are cheap, and the world
+    /// may have been rebuilt since the last response — and then diffed against
+    /// what was last sent for this document. A `previousResultId` this server
+    /// no longer holds falls back to the full response, as the protocol
+    /// prescribes.
+    async fn semantic_tokens_full_delta(
+        &self,
+        params: SemanticTokensDeltaParams,
+    ) -> Result<Option<SemanticTokensFullDeltaResult>> {
+        let uri = params.text_document.uri;
+        let held = uri.clone();
+        let tokens = self
+            .read_world(move |world| features::semantic::semantic_tokens(world, &held))
+            .await;
+        Ok(Some(
+            match self
+                .tokens
+                .delta(&uri, &params.previous_result_id, tokens)
+            {
+                Ok(delta) => SemanticTokensFullDeltaResult::TokensDelta(delta),
+                Err(full) => SemanticTokensFullDeltaResult::Tokens(full),
+            },
+        ))
     }
 
     /// `textDocument/codeLens` — the `.jm2` section jumps (V§13).
@@ -864,6 +984,10 @@ impl LanguageServer for Backend {
         if let Ok(mut pending) = self.map_edits.lock() {
             pending.remove(&uri);
         }
+        // The next `full` for this document starts a fresh result-id chain,
+        // and holding the old tokens would only grow with every file the user
+        // visits.
+        self.tokens.forget(&uri);
         let path = uri.to_file_path().ok();
         self.world.write().await.docs.close(&uri);
 
@@ -1042,8 +1166,51 @@ mod tests {
             "exactly the commands this server can execute, and no others"
         );
 
-        // Not yet implemented — must stay unadvertised.
-        assert!(caps.semantic_tokens_provider.is_none());
+        // **Task 12, the final step of the same capability-growth ruling.**
+        // Semantic tokens were the last capability held back; with the legend
+        // and both handlers in place, the set this server advertises is now
+        // complete, so this asserts the provider rather than its absence.
+        let tokens = match caps.semantic_tokens_provider {
+            Some(SemanticTokensServerCapabilities::SemanticTokensOptions(ref options)) => options,
+            other => panic!("semantic tokens must advertise static options: {other:?}"),
+        };
+        assert_eq!(
+            tokens.legend.token_types,
+            features::semantic::TOKEN_TYPES.to_vec(),
+            "the legend is the reference's 22 types, in its order"
+        );
+        assert!(tokens.legend.token_modifiers.is_empty());
+        assert_eq!(
+            tokens.full,
+            Some(SemanticTokensFullOptions::Delta { delta: Some(true) }),
+            "full and full/delta, both served"
+        );
+        assert_eq!(
+            tokens.range, None,
+            "no range provider: the reference has no range-restricted variant"
+        );
+
+        // Nothing is held back any more. Every capability named here is
+        // served by a handler in this file.
+        assert!(
+            caps.document_highlight_provider.is_none(),
+            "a capability with no provider must stay unadvertised"
+        );
+        assert!(caps.document_symbol_provider.is_none());
+        assert!(caps.workspace_symbol_provider.is_none());
+        assert!(caps.code_action_provider.is_none());
+        assert!(caps.document_formatting_provider.is_none());
+        assert!(caps.declaration_provider.is_none());
+        assert!(caps.implementation_provider.is_none());
+        assert!(caps.type_definition_provider.is_none());
+        assert!(caps.folding_range_provider.is_none());
+        assert!(caps.selection_range_provider.is_none());
+        assert!(caps.linked_editing_range_provider.is_none());
+        assert!(caps.call_hierarchy_provider.is_none());
+        assert!(caps.moniker_provider.is_none());
+        assert!(caps.document_link_provider.is_none());
+        assert!(caps.document_on_type_formatting_provider.is_none());
+        assert!(caps.document_range_formatting_provider.is_none());
     }
 
     #[test]

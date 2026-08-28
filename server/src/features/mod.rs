@@ -12,12 +12,15 @@
 //! afterwards. See that type for why.
 
 pub mod code_lens;
+pub mod colors;
 pub mod completion;
 pub mod definition;
 pub mod diagnostics;
 pub mod hover;
+pub mod inlay;
 pub mod references;
 pub mod rename;
+pub mod semantic;
 pub mod signature;
 
 use std::collections::{BTreeSet, HashMap};
