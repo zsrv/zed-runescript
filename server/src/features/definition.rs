@@ -17,14 +17,24 @@ use super::PendingLocations;
 /// calls [`PendingLocations::resolve_one`], because turning the declaration's
 /// byte columns into UTF-16 may mean reading a file that is not open.
 pub fn definition(world: &World, uri: &Url, position: Position) -> Option<PendingLocations> {
-    let request = super::request(world, uri, position)?;
+    let request = super::request_ungated(world, uri, position)?;
 
     // `:14-16` — a map id goes straight to the declaration of the identifier
     // its number names; there is no active-file cache for a `.jm2`.
+    //
+    // Taken before `isAdvancedFeaturesEnabled`, per the controller's ruling
+    // and for the reasons set out at [`crate::features::hover::hover`]: the
+    // gate demands a `jm2.pack` no content tree has, and the branch's own
+    // `hasSymbols` requirement is the stricter guard.
     if scan::is_map_file(&request.path) {
         let (identifier, _) = maps::identifier_at(world, &request.path, request.line, request.col)?;
         let (path, range) = identifier.declaration.as_ref()?;
         return Some(PendingLocations::one(world, path, *range));
+    }
+
+    // Every non-map path keeps the gate exactly where the reference has it.
+    if !world.features_enabled(&request.path) {
+        return None;
     }
 
     // `:19-22` — the active file's match, and only for a type that is cached

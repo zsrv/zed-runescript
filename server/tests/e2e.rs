@@ -937,9 +937,11 @@ const M50_50_JM2: &str = "\
 0 12 22 : 7
 ";
 
+/// Deliberately **without** a `jm2.pack`: no real content tree has one, and
+/// the map hover/definition branch no longer asks for it (controller ruling —
+/// see `features::hover::hover`).
 fn map_fixture() -> Fixture {
     Fixture::new()
-        .file("data/jm2.pack", "0=m50_50\n")
         .file("data/loc.pack", "4=willow_tree\n")
         .file("data/willow_tree.loc", "[willow_tree]\nname=Willow tree\n")
         .file("data/npc.pack", "7=goblin\n")

@@ -28,12 +28,34 @@ pub fn hover(world: &World, uri: &Url, position: Position) -> Option<Hover> {
     if !world.settings.hover_enabled {
         return None;
     }
-    let request = super::request(world, uri, position)?;
+    let request = super::request_ungated(world, uri, position)?;
 
     // `:21-23` — a `.jm2` takes the map branch and none of the rest of
     // `appendHover`: no active-file item, and no diagnostic suppression.
+    //
+    // **Deliberate deviation (controller ruling): the map branch is taken
+    // *before* `isAdvancedFeaturesEnabled`.** `featureAvailability.ts` has no
+    // alias or exemption for `jm2`, so its gate demands a `jm2.pack` — and no
+    // real Lost City content tree has one (`Content/pack/` carries category,
+    // dbrow, dbtable, enum, hunt, mesanim, param, script…), which makes the
+    // reference's own map hover permanently dead. The defect is latent there
+    // because its *visible* map features — codelens, decorations,
+    // diagnostics — are registered outside the gate, and they stay ungated
+    // here too.
+    //
+    // Dropping it is safe rather than merely convenient:
+    // [`crate::maps::identifier_at`] already requires the id cache to hold
+    // symbols for the entry's kind (`mapManager.ts:47`), and that cache is
+    // filled by `loc`/`npc`/`obj`/`flo` `.pack` scanning — the very packs the
+    // gate was standing in for. With no packs the branch answers nothing, gate
+    // or no gate; with them, it answers what the reference intended to.
     if scan::is_map_file(&request.path) {
         return map_hover(world, &request);
+    }
+
+    // Every non-map path keeps the gate exactly where the reference has it.
+    if !world.features_enabled(&request.path) {
+        return None;
     }
 
     // `:50-53` — where a diagnostic already covers the position, the client

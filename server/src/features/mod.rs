@@ -53,10 +53,26 @@ pub struct Request<'a> {
 /// file with no buffer could only ever have produced "nothing" anyway, and
 /// reading it from disk first would be pure waste inside the read guard.
 pub fn request<'a>(world: &'a World, uri: &Url, position: Position) -> Option<Request<'a>> {
+    let request = request_ungated(world, uri, position)?;
+    world.features_enabled(&request.path).then_some(request)
+}
+
+/// [`request`] without `isAdvancedFeaturesEnabled`.
+///
+/// **One caller, deliberately**: the `.jm2` branch of hover and
+/// go-to-definition (V§13). See [`hover::hover`] for why the gate is dropped
+/// there — in short, `featureAvailability.ts` demands a `jm2.pack` that no
+/// real content tree contains, and the map branch's own `hasSymbols` check is
+/// the stricter guard the gate was standing in for.
+///
+/// Everything else still goes through [`request`]; there is no path here that
+/// widens the gate for a non-map file.
+pub fn request_ungated<'a>(
+    world: &'a World,
+    uri: &Url,
+    position: Position,
+) -> Option<Request<'a>> {
     let path = uri.to_file_path().ok()?;
-    if !world.features_enabled(&path) {
-        return None;
-    }
     let doc = world.docs.borrow(uri)?;
     let (line, col) = text::from_lsp_position(position, doc);
     Some(Request {

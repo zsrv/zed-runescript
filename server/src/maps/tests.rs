@@ -431,14 +431,24 @@ struct Fixture {
 
 impl Fixture {
     fn build() -> Fixture {
+        Fixture::build_with_packs(true)
+    }
+
+    /// `jm2_pack` writes the `jm2.pack` the reference's feature gate would have
+    /// demanded of a map file. **No real Lost City content tree contains one**
+    /// (`Content/pack/` has category, dbrow, dbtable, enum, hunt, mesanim,
+    /// param, script… and no jm2), which is why the jm2 hover/definition
+    /// branch no longer asks that gate — see [`without_a_jm2_pack…`] below.
+    fn build_with_packs(jm2_pack: bool) -> Fixture {
         let fixture = Fixture {
             dir: tempfile::Builder::new()
                 .prefix("runescript-maps-")
                 .tempdir()
                 .expect("tempdir"),
         };
-        // The gate: `.jm2` needs a `jm2.pack` (`featureAvailability.ts:23-24`).
-        fixture.write("data/jm2.pack", "0=m50_50\n");
+        if jm2_pack {
+            fixture.write("data/jm2.pack", "0=m50_50\n");
+        }
         fixture.write("data/loc.pack", "4=willow_tree\n");
         fixture.write("data/willow_tree.loc", "[willow_tree]\nname=Willow tree\n");
         fixture.write("data/npc.pack", "7=goblin\n");
@@ -546,6 +556,73 @@ fn hovering_a_map_id_renders_the_identifiers_hover() {
         .is_none(),
         "an id no pack resolves has no identifier"
     );
+}
+
+/// **Deliberate deviation from the reference** (controller ruling): the jm2
+/// hover/definition branch asks no `isAdvancedFeaturesEnabled`.
+///
+/// `featureAvailability.ts` has no alias or exemption for `jm2`, so the gate
+/// demands a `jm2.pack` — and no real Lost City content tree has one, which
+/// makes the reference's own map hover permanently dead. (Its *visible* map
+/// features — codelens, decorations, diagnostics — are registered outside the
+/// gate, which is why the defect went unnoticed there and why they stay
+/// ungated here.)
+///
+/// Dropping the gate is safe because the map branch already requires the id
+/// cache to hold symbols for the entry's kind, and that cache is filled by
+/// `loc`/`npc`/`obj`/`flo` `.pack` scanning — i.e. by the very packs whose
+/// presence the gate was standing in for.
+#[test]
+fn without_a_jm2_pack_a_map_id_still_hovers_and_resolves() {
+    let fixture = Fixture::build_with_packs(false);
+    let world = fixture.scanned("maps/m50_50.jm2");
+    let uri = fixture.url("maps/m50_50.jm2");
+    assert!(
+        !world.features_enabled(&fixture.path("maps/m50_50.jm2")),
+        "the gate is shut — there is no jm2.pack — and the branch runs anyway"
+    );
+
+    // `0 12 22 : 7` — an NPC id, resolved through the npc.pack that *is* there.
+    let position = Position {
+        line: 7,
+        character: 10,
+    };
+    let found = hover(&world, &uri, position).expect("map hover without a jm2.pack");
+    let markdown = match &found.contents {
+        HoverContents::Markup(markup) => markup.value.clone(),
+        other => panic!("hover must be markdown: {other:?}"),
+    };
+    assert!(markdown.starts_with("<b>NPC</b>&ensp;goblin [7]"), "{markdown}");
+
+    let location = definition(&world, &uri, position)
+        .and_then(PendingLocations::resolve_one)
+        .expect("the NPC declaration");
+    assert_eq!(location.uri, fixture.url("data/goblin.npc"));
+}
+
+/// The other half of that safety argument: with no `.pack` at all there are no
+/// symbols, so the branch answers nothing — exactly what the gate would have
+/// done, without needing the gate.
+#[test]
+fn with_no_packs_at_all_a_map_id_resolves_to_nothing() {
+    let fixture = Fixture {
+        dir: tempfile::Builder::new()
+            .prefix("runescript-maps-bare-")
+            .tempdir()
+            .expect("tempdir"),
+    };
+    fixture.write("maps/m50_50.jm2", M50_50);
+    let world = fixture.scanned("maps/m50_50.jm2");
+    let uri = fixture.url("maps/m50_50.jm2");
+    let position = Position {
+        line: 7,
+        character: 10,
+    };
+    assert!(!world.caches.ids.has_symbols(MatchTypeId::Npc));
+    assert!(hover(&world, &uri, position).is_none());
+    assert!(definition(&world, &uri, position).is_none());
+    // The ungated features are unaffected: the sections are still there.
+    assert_eq!(code_lens::code_lens(&world, &uri).len(), 4);
 }
 
 #[test]
