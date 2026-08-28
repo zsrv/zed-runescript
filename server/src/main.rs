@@ -23,10 +23,27 @@ async fn main() {
         //
         // Document synchronisation is only meaningful if a request is
         // answered against the edits that preceded it, so arrival order is
-        // the contract, not an optimisation to trade away. Serialising costs
-        // little here: every handler hands its real work to the blocking pool
-        // and returns quickly, and the one genuinely long job — the workspace
-        // scan — is a detached `tokio::spawn` that never occupies this slot.
+        // the contract, not an optimisation to trade away.
+        //
+        // Serialising costs nothing, including for the one genuinely long job.
+        // The workspace scan is ~2.6s on a real content tree and it *is*
+        // awaited in this slot — by `initialized`, and again on every
+        // `.git/HEAD` branch switch. What makes that free is that the scan
+        // holds the world's **write** lock for its whole duration: under any
+        // concurrency level, every other handler would reach for the read lock
+        // and block there for exactly as long. Serialising only moves the wait
+        // from the lock to the queue.
+        //
+        // **The invariant this slot imposes: no handler may await a
+        // server→client request.** A request's answer arrives as an incoming
+        // message, and an incoming message needs this slot — which the waiting
+        // handler is holding. tower-lsp's server→client channel is bounded at
+        // 100, so once it is full the deadlock is permanent and unrecoverable.
+        // Every such call is therefore detached into a `tokio::spawn`:
+        // `initialized`'s `register_capability`, `executeCommand`'s
+        // `show_document`, and the `semanticTokens/refresh` a background
+        // rebuild sends. Notifications (`publishDiagnostics`, `logMessage`)
+        // are safe to await — nothing comes back.
         .concurrency_level(1)
         .serve(service)
         .await;

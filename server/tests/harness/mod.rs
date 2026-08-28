@@ -125,6 +125,9 @@ pub struct Client {
     stderr: Arc<Mutex<String>>,
     next_id: i64,
     exited: bool,
+    /// Server→client request methods this client deliberately leaves
+    /// unanswered — see [`Client::stall`].
+    stalled: Vec<String>,
 }
 
 impl Client {
@@ -182,7 +185,19 @@ impl Client {
             stderr,
             next_id: 0,
             exited: false,
+            stalled: Vec::new(),
         }
+    }
+
+    /// Stop answering the server→client request `method`, the way a busy or
+    /// wedged client would.
+    ///
+    /// This is how a test proves the server does not *await* a reply it may
+    /// never get: with tower-lsp's one message slot, a handler blocked on a
+    /// client response can never be unblocked, since the response would need
+    /// the slot the handler is holding.
+    pub fn stall(&mut self, method: &str) {
+        self.stalled.push(method.to_string());
     }
 
     /// Everything the server has written to stderr so far.
@@ -329,6 +344,13 @@ impl Client {
         };
         if msg.get("result").is_some() || msg.get("error").is_some() {
             return; // a response, not a request
+        }
+        if self
+            .stalled
+            .iter()
+            .any(|stalled| method.as_str() == Some(stalled.as_str()))
+        {
+            return;
         }
         let id = id.clone();
         // `window/showDocument` is the one server→client request whose result
@@ -483,6 +505,7 @@ pub fn client_capabilities() -> Value {
                 "resourceOperations": ["create", "rename", "delete"],
             },
             "didChangeWatchedFiles": { "dynamicRegistration": true, "relativePatternSupport": true },
+            "semanticTokens": { "refreshSupport": true },
             "fileOperations": { "willRename": true, "didRename": true },
         },
         "textDocument": {

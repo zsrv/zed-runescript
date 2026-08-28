@@ -1063,10 +1063,13 @@ fn map_code_lens_command_and_hover_over_the_wire() {
             "arguments": arguments,
         }),
     );
+    // `wait_for`, not a scan of what is already buffered: the request is
+    // detached (it must never be awaited from inside the single message slot),
+    // so it may leave the server after the command's own response does.
     let shown = client
-        .buffered()
-        .into_iter()
-        .find(|msg| msg.get("method").and_then(|m| m.as_str()) == Some("window/showDocument"))
+        .wait_for(Duration::from_secs(2), |msg| {
+            msg.get("method").and_then(|m| m.as_str()) == Some("window/showDocument")
+        })
         .unwrap_or_else(|| {
             panic!(
                 "executeCommand must send window/showDocument: {:?}",
@@ -1330,6 +1333,117 @@ fn a_request_straight_after_did_open_sees_the_document() {
 
         client.close(&uri);
     }
+
+    let stderr = client.stderr();
+    assert!(!stderr.contains("panicked"), "server panicked:\n{stderr}");
+    client.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// Final review — the single message slot, and the refresh a background
+// rebuild owes the client
+// ---------------------------------------------------------------------------
+
+/// **No handler may await a server→client request.**
+///
+/// The server processes one message at a time (`concurrency_level(1)`, and see
+/// `main.rs` for why), so a handler blocked on a client's reply can never be
+/// unblocked: the reply is an incoming message, and an incoming message needs
+/// the slot the handler is holding. `executeCommand` used to await
+/// `window/showDocument` from exactly there.
+///
+/// The client here never answers that request, which is the wedged-client case
+/// in its strongest form. The command must still answer, and the server must
+/// still serve everything after it.
+#[test]
+fn execute_command_answers_without_the_clients_reply() {
+    let fixture = map_fixture();
+    let mut client = Client::spawn();
+    client.initialize(fixture.root());
+    await_scan(&mut client);
+    let uri = client.open(&fixture.path("maps/m50_50.jm2"), M50_50_JM2, "jm2");
+
+    client.stall("window/showDocument");
+    client.request(
+        "workspace/executeCommand",
+        serde_json::json!({
+            "command": "runescript.jumpToMapSection",
+            "arguments": [uri, 2],
+        }),
+    );
+
+    // The request did go out; it is simply never going to be answered.
+    client
+        .wait_for(Duration::from_secs(2), |msg| {
+            msg.get("method").and_then(|m| m.as_str()) == Some("window/showDocument")
+        })
+        .expect("executeCommand must still ask the client to reveal the section");
+
+    // And the message slot is free: a later request is served normally.
+    let lenses = client.request(
+        "textDocument/codeLens",
+        serde_json::json!({ "textDocument": { "uri": uri } }),
+    );
+    assert_eq!(
+        lenses.as_array().map(Vec::len),
+        Some(3),
+        "the server must keep serving with a reply outstanding: {lenses}"
+    );
+
+    let stderr = client.stderr();
+    assert!(!stderr.contains("panicked"), "server panicked:\n{stderr}");
+    client.shutdown();
+}
+
+/// `workspace/semanticTokens/refresh` after a rebuild the client did not ask
+/// for.
+///
+/// A semantic token is a function of the *workspace*, not of the file's own
+/// text: `~a_proc` classifies as a proc only because something declares
+/// `a_proc`. So a file appearing on disk changes the tokens of every open
+/// buffer, and unless the server says so the client goes on painting what it
+/// was last sent.
+#[test]
+fn a_watched_file_change_refreshes_semantic_tokens() {
+    let fixture = Fixture::builder()
+        .file("engine.rs2", "[command,mes](string $text)\n")
+        .file("script.pack", "0=mes\n")
+        .file(
+            "scripts/b.rs2",
+            "[proc,b_proc](int $n)(int)\nreturn(~a_proc($n));\n",
+        )
+        .build();
+    let mut client = Client::spawn();
+    client.initialize(fixture.root());
+    await_scan(&mut client);
+
+    let uri = client.open(
+        &fixture.path("scripts/b.rs2"),
+        "[proc,b_proc](int $n)(int)\nreturn(~a_proc($n));\n",
+        "runescript",
+    );
+    client.request(
+        "textDocument/semanticTokens/full",
+        serde_json::json!({ "textDocument": { "uri": uri } }),
+    );
+
+    // `a_proc` is declared on disk, outside every open buffer.
+    let created = fixture.write(
+        "scripts/a.rs2",
+        "[proc,a_proc](int $count)(int)\nreturn($count);\n",
+    );
+    client.notify(
+        "workspace/didChangeWatchedFiles",
+        serde_json::json!({
+            "changes": [{ "uri": harness::path_to_uri(&created), "type": 1 }]
+        }),
+    );
+
+    client
+        .wait_for(Duration::from_secs(2), |msg| {
+            msg.get("method").and_then(|m| m.as_str()) == Some("workspace/semanticTokens/refresh")
+        })
+        .expect("a watched-file rebuild must tell the client its tokens are stale");
 
     let stderr = client.stderr();
     assert!(!stderr.contains("panicked"), "server panicked:\n{stderr}");

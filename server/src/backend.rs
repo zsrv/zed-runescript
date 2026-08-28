@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -45,6 +46,10 @@ pub const WILL_RENAME_GLOB: &str = "**/*.{if,synth,mid,ob2}";
 /// unregistered if the workspace folders ever change.
 pub const WATCHED_FILES_REGISTRATION: &str = "runescript-watched-files";
 
+/// One document's in-flight debounced rebuild: the generation number that
+/// identifies the task, and the task itself.
+type PendingRebuild = (u64, JoinHandle<()>);
+
 /// Shared server state.
 ///
 /// Everything the language features read lives in one [`World`] behind a
@@ -56,7 +61,16 @@ pub struct Backend {
     pub world: Arc<RwLock<World>>,
     /// The in-flight debounced rebuild of each edited document
     /// (`eventHandlers.ts:87` — `clearTimeout(pendingTimer)`).
-    debounced: Arc<Mutex<HashMap<Url, JoinHandle<()>>>>,
+    ///
+    /// Each entry carries the generation number of the task that owns it, so
+    /// a task can remove *its own* entry when it finishes and never the newer
+    /// one that superseded it. Without that removal an entry would outlive the
+    /// rebuild it describes, and [`Backend::flush_pending_rebuild`] would
+    /// abort-and-repeat a rebuild that had already happened — once per rename,
+    /// for the rest of the session, for every file the user had ever typed in.
+    debounced: Arc<Mutex<HashMap<Url, PendingRebuild>>>,
+    /// Hands out the generation numbers above.
+    generation: Arc<AtomicU64>,
     /// `pendingStartLine` / `pendingEndLine` — `mapManager.ts:26-27`: the
     /// widest line span the edits to each `.jm2` have touched since its last
     /// re-parse, accumulated across the debounce window and consumed when it
@@ -67,6 +81,9 @@ pub struct Backend {
     /// outside the world because it is a record of what went *out*, not of
     /// what the workspace contains, and it must survive a rebuild untouched.
     tokens: Arc<features::semantic::TokenCache>,
+    /// `workspace.semanticTokens.refreshSupport` — whether the client accepts
+    /// [`Backend::refresh_semantic_tokens`]. Set once, in `initialize`.
+    semantic_refresh: Arc<AtomicBool>,
 }
 
 impl Backend {
@@ -75,8 +92,10 @@ impl Backend {
             client,
             world: Arc::new(RwLock::new(World::new())),
             debounced: Arc::new(Mutex::new(HashMap::new())),
+            generation: Arc::new(AtomicU64::new(0)),
             map_edits: Arc::new(Mutex::new(HashMap::new())),
             tokens: Arc::new(features::semantic::TokenCache::new()),
+            semantic_refresh: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -129,6 +148,43 @@ impl Backend {
         publish_diagnostics(Arc::clone(&self.world), self.client.clone()).await;
     }
 
+    /// `workspace/semanticTokens/refresh` — tell the client that the tokens of
+    /// everything it has open may have changed.
+    ///
+    /// A semantic token is not a function of the file's own text: whether a
+    /// word classifies as a proc, a label or nothing at all depends on what
+    /// the *workspace* declares. So a rebuild the client did not ask for — a
+    /// watched-file change, a `.git/HEAD` branch switch — silently invalidates
+    /// the tokens of every open buffer, and nothing else would ever tell it.
+    ///
+    /// **Sent on those background rebuilds only**, not after the debounced one
+    /// a `didChange` schedules: that rebuild follows an edit the client made
+    /// itself, and a client re-requests tokens for a document it just typed
+    /// in. A refresh there would be one forced re-request per burst of typing
+    /// for an answer the client was about to ask for anyway.
+    ///
+    /// **Detached**, per the invariant in `main.rs`: this is a server→client
+    /// *request*, and no handler may await one.
+    fn refresh_semantic_tokens(&self) {
+        // The request is only legal if the client advertised
+        // `workspace.semanticTokens.refreshSupport`; without it the answer is
+        // MethodNotFound, not a refresh.
+        if !self.semantic_refresh.load(Ordering::Relaxed) {
+            return;
+        }
+        let client = self.client.clone();
+        tokio::spawn(async move {
+            if let Err(error) = client.semantic_tokens_refresh().await {
+                client
+                    .log_message(
+                        MessageType::LOG,
+                        format!("the client refused a semantic-token refresh ({error})"),
+                    )
+                    .await;
+            }
+        });
+    }
+
     /// One `prepareRename` attempt against the world as it stands.
     async fn prepare_rename_now(
         &self,
@@ -167,14 +223,17 @@ impl Backend {
     /// published here for the same reason.
     ///
     /// Returns whether anything was pending, so a caller can tell a genuinely
-    /// empty answer from one worth asking for again.
+    /// empty answer from one worth asking for again. "Pending" means pending:
+    /// a task that has already run removed its own entry as it finished, so a
+    /// document that was edited once and left alone is not rebuilt again by
+    /// every later rename.
     async fn flush_pending_rebuild(&self, uri: &Url) -> bool {
         let pending = self
             .debounced
             .lock()
             .ok()
             .and_then(|mut pending| pending.remove(uri));
-        let Some(task) = pending else {
+        let Some((_, task)) = pending else {
             return false;
         };
         task.abort();
@@ -257,14 +316,21 @@ impl Backend {
 
 /// [`Backend::publish_diagnostics`], as a free function so the debounced
 /// rebuild — which owns no `&self` — can call it too.
+///
+/// Both phases run on the *same* blocking thread, and in this order:
+/// `take_pending` under the read guard, then `resolve` — which may read a file
+/// that is not open — with the guard already dropped. `resolve` used to run on
+/// the async executor instead, which put a disk read per unopened file behind
+/// every debounced rebuild, i.e. after every burst of typing.
 async fn publish_diagnostics(world: Arc<RwLock<World>>, client: Client) {
-    let held = Arc::clone(&world);
-    let pending = tokio::task::spawn_blocking(move || {
-        features::diagnostics::take_pending(&held.blocking_read())
+    let resolved = tokio::task::spawn_blocking(move || {
+        // The guard is a temporary of this statement and is gone by the next.
+        let pending = features::diagnostics::take_pending(&world.blocking_read());
+        pending.resolve()
     })
     .await
     .unwrap_or_default();
-    for (uri, diagnostics) in pending.resolve() {
+    for (uri, diagnostics) in resolved {
         client.publish_diagnostics(uri, diagnostics, None).await;
     }
 }
@@ -431,9 +497,26 @@ fn workspace_roots(params: &InitializeParams) -> Vec<PathBuf> {
     roots
 }
 
+/// Whether the client will accept `workspace/semanticTokens/refresh` —
+/// `workspace.semanticTokens.refreshSupport` (LSP 3.17 §Semantic Tokens).
+///
+/// Absent means no: the refresh is a request, and a client that never
+/// advertised it answers MethodNotFound rather than repainting.
+fn semantic_refresh_supported(params: &InitializeParams) -> bool {
+    params
+        .capabilities
+        .workspace
+        .as_ref()
+        .and_then(|workspace| workspace.semantic_tokens.as_ref())
+        .and_then(|tokens| tokens.refresh_support)
+        .unwrap_or(false)
+}
+
 #[tower_lsp::async_trait]
 impl LanguageServer for Backend {
     async fn initialize(&self, params: InitializeParams) -> Result<InitializeResult> {
+        self.semantic_refresh
+            .store(semantic_refresh_supported(&params), Ordering::Relaxed);
         {
             let mut world = self.world.write().await;
             world.settings = Settings::from_value(params.initialization_options.as_ref());
@@ -520,13 +603,19 @@ impl LanguageServer for Backend {
         let position = params.text_document_position_params;
         let uri = position.text_document.uri;
         let at = position.position;
-        // `resolve_one` runs *after* `read_world` has dropped the guard: it
-        // may have to read the declaring file to convert its columns.
-        Ok(self
+        // `resolve_one` runs *after* `read_world` has dropped the guard — it
+        // may have to read the declaring file to convert its columns — and on
+        // a blocking thread, because that read is disk IO and this is the
+        // async executor.
+        let pending = self
             .read_world(move |world| features::definition::definition(world, &uri, at))
-            .await
-            .and_then(features::PendingLocations::resolve_one)
-            .map(GotoDefinitionResponse::Scalar))
+            .await;
+        let location = tokio::task::spawn_blocking(move || {
+            pending.and_then(features::PendingLocations::resolve_one)
+        })
+        .await
+        .unwrap_or_default();
+        Ok(location.map(GotoDefinitionResponse::Scalar))
     }
 
     async fn references(&self, params: ReferenceParams) -> Result<Option<Vec<Location>>> {
@@ -534,13 +623,18 @@ impl LanguageServer for Backend {
         let at = params.text_document_position.position;
         let include_declaration = params.context.include_declaration;
         // Likewise: the guard is gone before any of the referencing files that
-        // are not open is read.
+        // are not open is read, and the reading — which for a widely
+        // referenced identifier is hundreds of files — happens on a blocking
+        // thread rather than on the async executor.
         let pending = self
             .read_world(move |world| {
                 features::references::references(world, &uri, at, include_declaration)
             })
             .await;
-        Ok(Some(pending.resolve()))
+        let locations = tokio::task::spawn_blocking(move || pending.resolve())
+            .await
+            .unwrap_or_default();
+        Ok(Some(locations))
     }
 
     /// The completion providers — V§6.
@@ -691,6 +785,13 @@ impl LanguageServer for Backend {
     ///
     /// A failure to show is logged, not returned: the user asked to jump, and
     /// an error dialog would be a worse answer than a line that did not move.
+    ///
+    /// **The `show_document` request is detached**, per the invariant in
+    /// `main.rs`. It is a server→client request, this handler occupies the
+    /// server's one message slot, and tower-lsp's server→client channel holds
+    /// 100 messages: awaiting the client's answer from in here would, behind a
+    /// full channel, deadlock the server permanently. Nothing about the
+    /// command's own answer — always `null` — depends on it.
     async fn execute_command(&self, params: ExecuteCommandParams) -> Result<Option<Value>> {
         if params.command != features::code_lens::JUMP_TO_MAP_SECTION {
             self.client
@@ -714,23 +815,25 @@ impl LanguageServer for Backend {
             return Ok(None);
         };
         let at = Position { line, character: 0 };
-        if let Err(error) = self
-            .client
-            .show_document(ShowDocumentParams {
-                uri,
-                external: None,
-                take_focus: Some(true),
-                selection: Some(Range { start: at, end: at }),
-            })
-            .await
-        {
-            self.client
-                .log_message(
-                    MessageType::WARNING,
-                    format!("the client would not reveal the map section ({error})"),
-                )
-                .await;
-        }
+        let client = self.client.clone();
+        tokio::spawn(async move {
+            if let Err(error) = client
+                .show_document(ShowDocumentParams {
+                    uri,
+                    external: None,
+                    take_focus: Some(true),
+                    selection: Some(Range { start: at, end: at }),
+                })
+                .await
+            {
+                client
+                    .log_message(
+                        MessageType::WARNING,
+                        format!("the client would not reveal the map section ({error})"),
+                    )
+                    .await;
+            }
+        });
         Ok(None)
     }
 
@@ -930,7 +1033,11 @@ impl LanguageServer for Backend {
         let world = Arc::clone(&self.world);
         let client = self.client.clone();
         let map_edits = Arc::clone(&self.map_edits);
+        let debounced = Arc::clone(&self.debounced);
         let pending_uri = uri.clone();
+        // Allocated before the spawn so the task can recognise its own entry
+        // in `debounced` and clean it up when it is done.
+        let generation = self.generation.fetch_add(1, Ordering::Relaxed);
         let task = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(DEBOUNCE_MS)).await;
             // `flushPendingEdits` — `mapManager.ts:181-195`: the accumulated
@@ -958,20 +1065,33 @@ impl LanguageServer for Backend {
             .await;
             // The debounced path publishes like every other rebuild.
             publish_diagnostics(world, client).await;
+            // Nothing else retires a finished entry, and one left behind makes
+            // every later `flush_pending_rebuild` for this document abort and
+            // repeat a rebuild that already happened. Only *our own* entry is
+            // removed: a newer `didChange` may have replaced it while we ran,
+            // and that rebuild is still owed.
+            if let Ok(mut pending) = debounced.lock() {
+                if pending
+                    .get(&pending_uri)
+                    .is_some_and(|(owner, _)| *owner == generation)
+                {
+                    pending.remove(&pending_uri);
+                }
+            }
         });
         let superseded = self
             .debounced
             .lock()
             .ok()
-            .and_then(|mut pending| pending.insert(uri, task));
-        if let Some(superseded) = superseded {
+            .and_then(|mut pending| pending.insert(uri, (generation, task)));
+        if let Some((_, superseded)) = superseded {
             superseded.abort();
         }
     }
 
     async fn did_close(&self, params: DidCloseTextDocumentParams) {
         let uri = params.text_document.uri;
-        if let Some(task) = self
+        if let Some((_, task)) = self
             .debounced
             .lock()
             .ok()
@@ -1026,6 +1146,12 @@ impl LanguageServer for Backend {
                     ),
                 )
                 .await;
+            // Every identifier in the workspace may have changed meaning.
+            self.refresh_semantic_tokens();
+            return;
+        }
+
+        if paths.is_empty() {
             return;
         }
 
@@ -1059,6 +1185,9 @@ impl LanguageServer for Backend {
         })
         .await;
         self.publish_diagnostics().await;
+        // A file changed on disk without the client's involvement, so the
+        // tokens of what it has open may no longer be what it was sent.
+        self.refresh_semantic_tokens();
     }
 }
 
@@ -1482,6 +1611,119 @@ mod tests {
                 placeholder: "a_proc".to_string(),
             }
         );
+    }
+
+    /// A debounced rebuild that has **run** is no longer pending.
+    ///
+    /// Nothing but the task itself retires its entry, and an entry left behind
+    /// makes [`Backend::flush_pending_rebuild`] abort-and-repeat a rebuild that
+    /// already happened — which every rename does, so one edit to a file used
+    /// to cost it a wasted rebuild on every rename for the rest of the
+    /// session. The second half of the test is the other side of the guard:
+    /// the retirement must never take out a *newer* task's entry.
+    #[tokio::test]
+    async fn a_finished_debounced_rebuild_stops_being_pending() {
+        let dir = tempfile::Builder::new()
+            .prefix("runescript-debounce-retire-")
+            .tempdir()
+            .expect("tempdir");
+        let write = |rel: &str, text: &str| {
+            let path = dir.path().join(rel);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            std::fs::write(&path, text).expect("write");
+            path
+        };
+        write("engine.rs2", "[command,mes](string $text)\n");
+        write("script.pack", "0=mes\n");
+        let text = "[proc,a_proc](int $n)(int)\nreturn($n);\n";
+        let a = write("scripts/a.rs2", text);
+        let uri = Url::from_file_path(&a).expect("absolute");
+
+        let (service, _socket) = tower_lsp::LspService::new(Backend::new);
+        let backend = service.inner();
+        {
+            let mut world = backend.world.write().await;
+            world.roots = vec![dir.path().to_path_buf()];
+            let roots = world.roots.clone();
+            scan::full_scan_roots(&roots, &mut world);
+            world.docs.open(uri.clone(), text.to_string(), 1);
+            scan::open_document(&a, &mut world);
+        }
+
+        let change = |version: i32, text: String| DidChangeTextDocumentParams {
+            text_document: VersionedTextDocumentIdentifier {
+                uri: uri.clone(),
+                version,
+            },
+            content_changes: vec![TextDocumentContentChangeEvent {
+                range: None,
+                range_length: None,
+                text,
+            }],
+        };
+        let pending_count = || backend.debounced.lock().expect("lock").len();
+
+        backend
+            .did_change(change(2, format!("// one\n{text}")))
+            .await;
+        assert_eq!(pending_count(), 1, "the rebuild is filed while it waits");
+
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(
+            pending_count(),
+            0,
+            "a rebuild that has run must retire its own entry"
+        );
+        assert!(
+            !backend.flush_pending_rebuild(&uri).await,
+            "nothing is pending, so there is nothing to flush and repeat"
+        );
+
+        // The retirement is generation-guarded, so a fresh edit after it is
+        // still pending — a task must never remove the entry that superseded
+        // it.
+        backend
+            .did_change(change(3, format!("// two\n{text}")))
+            .await;
+        assert_eq!(pending_count(), 1);
+        assert!(
+            backend.flush_pending_rebuild(&uri).await,
+            "the new rebuild is pending and must be flushed"
+        );
+    }
+
+    /// `workspace.semanticTokens.refreshSupport` gates the refresh, because a
+    /// client that never advertised it answers MethodNotFound.
+    #[test]
+    fn semantic_refresh_is_read_from_the_clients_capabilities() {
+        assert!(!semantic_refresh_supported(&InitializeParams::default()));
+
+        let with = |workspace: WorkspaceClientCapabilities| InitializeParams {
+            capabilities: ClientCapabilities {
+                workspace: Some(workspace),
+                ..ClientCapabilities::default()
+            },
+            ..InitializeParams::default()
+        };
+        assert!(!semantic_refresh_supported(&with(
+            WorkspaceClientCapabilities::default()
+        )));
+        assert!(!semantic_refresh_supported(&with(
+            WorkspaceClientCapabilities {
+                semantic_tokens: Some(SemanticTokensWorkspaceClientCapabilities {
+                    refresh_support: Some(false),
+                }),
+                ..WorkspaceClientCapabilities::default()
+            }
+        )));
+        assert!(semantic_refresh_supported(&with(
+            WorkspaceClientCapabilities {
+                semantic_tokens: Some(SemanticTokensWorkspaceClientCapabilities {
+                    refresh_support: Some(true),
+                }),
+                ..WorkspaceClientCapabilities::default()
+            }
+        )));
     }
 
     /// The map half of the debounced `didChange` pipeline — V§13,
