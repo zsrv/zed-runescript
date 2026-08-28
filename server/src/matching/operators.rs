@@ -49,8 +49,8 @@ pub(crate) fn match_from_operators(
             continue;
         };
 
-        let left_item = active.get_by_line_index(line_num, left.start);
-        let right_item = active.get_by_line_index(line_num, right.start);
+        let left_item = active.get_by_line_index(path, line_num, left.start);
+        let right_item = active.get_by_line_index(path, line_num, right.start);
         // Both sides already have a type; there is nothing to infer.
         if left_item.is_some() && right_item.is_some() {
             continue;
@@ -69,7 +69,7 @@ pub(crate) fn match_from_operators(
         // The identifier's own comparison types win; a match type with a fixed
         // comparison type is the fallback for a word whose identifier has not
         // been built (`operatorMatching.ts:29`).
-        let identifier = active.identifier_for(known, identifiers);
+        let identifier = active.identifier_for(path, known, identifiers);
         let comparison_types: Vec<Type> = match identifier {
             Some(identifier) if !identifier.comparison_types.is_empty() => {
                 identifier.comparison_types.clone()

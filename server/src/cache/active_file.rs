@@ -98,6 +98,15 @@ impl ActiveFileCache {
     }
 
     /// The `file !== uri.fsPath` guard of `get` — `activeFileCache.ts:166-168`.
+    ///
+    /// The reference applies it in `get` alone, so only `getByLineIndex` and
+    /// `getCallIdentifier` carry it; `getBlockScopeIdentifier` and
+    /// `getSwitchStmtType` are unguarded because nothing there ever asks them
+    /// about a file that is not the active one. This port *does* have such a
+    /// caller — [`crate::matching::single_word_match`] matches a transient
+    /// line for an arbitrary path — so the guard is applied to every getter
+    /// that answers a question about the file's structure. Without it a
+    /// DBCOLUMN would take another file's table name.
     pub fn is_for(&self, path: &Path) -> bool {
         self.file.as_deref() == Some(path)
     }
@@ -170,7 +179,22 @@ impl ActiveFileCache {
     }
 
     /// The core `get` — `activeFileCache.ts:165-173`, without the identifier.
-    pub fn get_by_line_index(&self, line: u32, col: u32) -> Option<&MatchResult> {
+    ///
+    /// `path` is the reference's `uri`: every getter that answers a question
+    /// about *this file's* structure opens with `if (file !== uri.fsPath)
+    /// return undefined` (`:166-168`), so a cache built for another file can
+    /// never answer. See the note on [`ActiveFileCache::is_for`] for why the
+    /// block, switch and local-variable getters take it too, where the
+    /// reference's do not.
+    pub fn get_by_line_index(&self, path: &Path, line: u32, col: u32) -> Option<&MatchResult> {
+        if !self.is_for(path) {
+            return None;
+        }
+        self.match_at(line, col)
+    }
+
+    /// [`ActiveFileCache::get_by_line_index`] with the guard already applied.
+    fn match_at(&self, line: u32, col: u32) -> Option<&MatchResult> {
         let items = self.matches.get(&line)?;
         find_match_in_range(col, items).map(|range| &range.data)
     }
@@ -179,14 +203,15 @@ impl ActiveFileCache {
     /// `activeFileCache.ts:179-185`).
     pub fn item_at<'a>(
         &'a self,
+        path: &Path,
         line: u32,
         col: u32,
         identifiers: &'a IdentifierCache,
     ) -> Option<Item<'a>> {
-        let result = self.get_by_line_index(line, col)?;
+        let result = self.get_by_line_index(path, line, col)?;
         Some(Item {
             result,
-            identifier: self.identifier_for(result, identifiers),
+            identifier: self.identifier_of(result, identifiers),
         })
     }
 
@@ -194,6 +219,19 @@ impl ActiveFileCache {
     /// variables come from the block-scoped cache, everything else from the
     /// workspace cache.
     pub fn identifier_for<'a>(
+        &'a self,
+        path: &Path,
+        result: &MatchResult,
+        identifiers: &'a IdentifierCache,
+    ) -> Option<&'a Identifier> {
+        if !self.is_for(path) {
+            return None;
+        }
+        self.identifier_of(result, identifiers)
+    }
+
+    /// [`ActiveFileCache::identifier_for`] with the guard already applied.
+    fn identifier_of<'a>(
         &'a self,
         result: &MatchResult,
         identifiers: &'a IdentifierCache,
@@ -207,22 +245,41 @@ impl ActiveFileCache {
     }
 
     /// The match that opens the block a line is in — `codeBlockCache.get`.
-    pub fn get_block_scope(&self, line: u32) -> Option<&MatchResult> {
+    pub fn get_block_scope(&self, path: &Path, line: u32) -> Option<&MatchResult> {
+        if !self.is_for(path) {
+            return None;
+        }
         self.code_blocks.get(line)
     }
 
     /// `getBlockScopeIdentifier` — `activeFileCache.ts:511-516`.
     pub fn block_scope_identifier<'a>(
         &'a self,
+        path: &Path,
+        line: u32,
+        identifiers: &'a IdentifierCache,
+    ) -> Option<&'a Identifier> {
+        if !self.is_for(path) {
+            return None;
+        }
+        self.block_scope_of(line, identifiers)
+    }
+
+    /// [`ActiveFileCache::block_scope_identifier`] with the guard applied.
+    fn block_scope_of<'a>(
+        &'a self,
         line: u32,
         identifiers: &'a IdentifierCache,
     ) -> Option<&'a Identifier> {
         let block = self.code_blocks.get(line)?;
-        self.identifier_for(block, identifiers)
+        self.identifier_of(block, identifiers)
     }
 
     /// `getSwitchStmtType` — `activeFileCache.ts:537-539`.
-    pub fn get_switch_type(&self, line: u32, brace_depth: u32) -> Option<MatchTypeId> {
+    pub fn get_switch_type(&self, path: &Path, line: u32, brace_depth: u32) -> Option<MatchTypeId> {
+        if !self.is_for(path) {
+            return None;
+        }
         self.switch_stmts.get(&brace_depth)?.get(line).copied()
     }
 
@@ -236,11 +293,15 @@ impl ActiveFileCache {
     /// called, so that is resolved instead.
     pub fn get_call_identifier<'a>(
         &'a self,
+        path: &Path,
         identifiers: &'a IdentifierCache,
         line: u32,
         call_name: &str,
         call_name_index: u32,
     ) -> Option<&'a Identifier> {
+        if !self.is_for(path) {
+            return None;
+        }
         let lowest = line.saturating_sub(CALL_LOOKBACK_LINES);
         for current in (lowest..=line).rev() {
             let words = self.words.get(&current);
@@ -250,7 +311,10 @@ impl ActiveFileCache {
             if call_word.value != call_name {
                 continue;
             }
-            let item = self.item_at(current, call_word.start, identifiers);
+            let item = self.match_at(current, call_word.start).map(|result| Item {
+                result,
+                identifier: self.identifier_of(result, identifiers),
+            });
             let unresolved = match item {
                 None => true,
                 Some(item) => {
@@ -279,9 +343,13 @@ impl ActiveFileCache {
     /// offer a variable that does not exist yet.
     pub fn local_var_names(
         &self,
+        path: &Path,
         line: u32,
         identifiers: &IdentifierCache,
     ) -> Vec<(String, String)> {
+        if !self.is_for(path) {
+            return Vec::new();
+        }
         let Some(key) = self.block_scope_key(line, identifiers) else {
             return Vec::new();
         };
@@ -361,7 +429,7 @@ impl ActiveFileCache {
     /// `cacheUtils.ts:9-11`, which keys on the identifier's (possibly
     /// post-processed) `name`, not on its cache key.
     fn block_scope_key(&self, line: u32, identifiers: &IdentifierCache) -> Option<IdentifierKey> {
-        let identifier = self.block_scope_identifier(line, identifiers)?;
+        let identifier = self.block_scope_of(line, identifiers)?;
         Some((identifier.name.clone(), identifier.match_id))
     }
 

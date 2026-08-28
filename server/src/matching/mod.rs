@@ -293,6 +293,7 @@ pub fn match_file(
             let ctx = Ctx::new(&file, line_text, line_num, words, word_index);
             let env = Env {
                 identifiers,
+                path: request.path,
                 active,
                 project,
             };
@@ -393,6 +394,7 @@ pub fn single_word_match(
     let ctx = Ctx::new(&file, request.line, request.line_num, &words, word_index);
     let env = Env {
         identifiers: &caches.identifiers,
+        path: request.path,
         active: &caches.active,
         project,
     };
@@ -450,9 +452,9 @@ fn response(ctx: Ctx<'_>, path: &Path, env: &Env<'_>) -> Option<MatchResult> {
             } else {
                 MatchTypeId::Dbrow
             };
-            let identifier = env
-                .active
-                .block_scope_identifier(ctx.line_num, env.identifiers)?;
+            let identifier =
+                env.active
+                    .block_scope_identifier(env.path, ctx.line_num, env.identifiers)?;
             if identifier.match_id != required {
                 return None;
             }

@@ -606,18 +606,36 @@ fn populated_script_cache() -> Caches {
 
 #[test]
 fn code_block_cache_maps_a_line_to_its_script() {
+    let fixture = script_fixture();
     let caches = populated_script_cache();
-    assert_eq!(caches.active.get_block_scope(0).unwrap().word, "first");
-    assert_eq!(caches.active.get_block_scope(2).unwrap().word, "first");
-    assert_eq!(caches.active.get_block_scope(5).unwrap().word, "second");
+    let path = fixture.path.as_path();
+    assert_eq!(caches.active.get_block_scope(path, 0).unwrap().word, "first");
+    assert_eq!(caches.active.get_block_scope(path, 2).unwrap().word, "first");
+    assert_eq!(
+        caches.active.get_block_scope(path, 5).unwrap().word,
+        "second"
+    );
     assert_eq!(
         caches
             .active
-            .block_scope_identifier(5, &caches.identifiers)
+            .block_scope_identifier(path, 5, &caches.identifiers)
             .unwrap()
             .name,
         "second"
     );
+
+    // Every structural getter is a no-op for another file
+    // (activeFileCache.ts:166-168).
+    let other = Path::new("/w/scripts/elsewhere.rs2");
+    assert!(caches.active.get_block_scope(other, 0).is_none());
+    assert!(caches
+        .active
+        .block_scope_identifier(other, 5, &caches.identifiers)
+        .is_none());
+    assert!(caches
+        .active
+        .local_var_names(other, 2, &caches.identifiers)
+        .is_empty());
 }
 
 #[test]
@@ -627,11 +645,11 @@ fn local_variables_are_scoped_to_their_code_block() {
 
     let first = caches
         .active
-        .item_at(2, fixture.word_start(2, 0), &caches.identifiers)
+        .item_at(&fixture.path, 2, fixture.word_start(2, 0), &caches.identifiers)
         .unwrap();
     let second = caches
         .active
-        .item_at(5, fixture.word_start(5, 0), &caches.identifiers)
+        .item_at(&fixture.path, 5, fixture.word_start(5, 0), &caches.identifiers)
         .unwrap();
 
     assert_eq!(first.result.word, "count");
@@ -663,14 +681,17 @@ fn local_variables_are_scoped_to_their_code_block() {
 
 #[test]
 fn local_variable_names_are_filtered_by_declaration_line() {
+    let fixture = script_fixture();
     let caches = populated_script_cache();
 
     // `$total` is declared on line 1, so it is not in scope on line 0.
     assert_eq!(
-        caches.active.local_var_names(0, &caches.identifiers),
+        caches.active.local_var_names(&fixture.path, 0, &caches.identifiers),
         vec![("count".to_string(), "parameter (int)".to_string())]
     );
-    let mut names = caches.active.local_var_names(2, &caches.identifiers);
+    let mut names = caches
+        .active
+        .local_var_names(&fixture.path, 2, &caches.identifiers);
     names.sort();
     assert_eq!(
         names,
@@ -681,7 +702,7 @@ fn local_variable_names_are_filtered_by_declaration_line() {
     );
     // The second block only sees its own.
     assert_eq!(
-        caches.active.local_var_names(5, &caches.identifiers),
+        caches.active.local_var_names(&fixture.path, 5, &caches.identifiers),
         vec![("count".to_string(), "parameter (int)".to_string())]
     );
 }
@@ -693,15 +714,33 @@ fn matches_are_found_by_line_and_column() {
     let start = fixture.word_start(0, 1);
 
     assert_eq!(
-        caches.active.get_by_line_index(0, start).unwrap().word,
+        caches
+            .active
+            .get_by_line_index(&fixture.path, 0, start)
+            .unwrap()
+            .word,
         "first"
     );
     assert_eq!(
-        caches.active.get_by_line_index(0, start + 2).unwrap().word,
+        caches
+            .active
+            .get_by_line_index(&fixture.path, 0, start + 2)
+            .unwrap()
+            .word,
         "first"
     );
-    assert!(caches.active.get_by_line_index(0, start - 1).is_none());
-    assert!(caches.active.get_by_line_index(3, 0).is_none());
+    assert!(caches
+        .active
+        .get_by_line_index(&fixture.path, 0, start - 1)
+        .is_none());
+    assert!(caches
+        .active
+        .get_by_line_index(&fixture.path, 3, 0)
+        .is_none());
+    assert!(caches
+        .active
+        .get_by_line_index(Path::new("/w/scripts/other.rs2"), 0, start)
+        .is_none());
     assert_eq!(caches.active.all_matches().len(), 9);
     assert!(caches.active.is_for(&fixture.path));
 }
@@ -732,10 +771,22 @@ fn switch_statements_are_cached_by_brace_depth() {
     }
 
     // The switch keyword sits at brace depth 0 and applies at depth 1.
-    assert_eq!(caches.active.get_switch_type(2, 1), Some(MatchTypeId::Obj));
-    assert_eq!(caches.active.get_switch_type(2, 0), None);
+    assert_eq!(
+        caches.active.get_switch_type(&fixture.path, 2, 1),
+        Some(MatchTypeId::Obj)
+    );
+    assert_eq!(caches.active.get_switch_type(&fixture.path, 2, 0), None);
     // dataTypeToMatchId falls back to SKIP for an unknown type keyword.
-    assert_eq!(caches.active.get_switch_type(5, 1), Some(MatchTypeId::Skip));
+    assert_eq!(
+        caches.active.get_switch_type(&fixture.path, 5, 1),
+        Some(MatchTypeId::Skip)
+    );
+    assert_eq!(
+        caches
+            .active
+            .get_switch_type(Path::new("/w/scripts/other.rs2"), 2, 1),
+        None
+    );
 }
 
 #[test]
@@ -782,7 +833,7 @@ fn get_call_identifier_walks_back_and_falls_back_to_the_queue_argument() {
     assert_eq!(
         caches
             .active
-            .get_call_identifier(&caches.identifiers, 1, "other", 0)
+            .get_call_identifier(&fixture.path, &caches.identifiers, 1, "other", 0)
             .unwrap()
             .name,
         "other"
@@ -791,14 +842,14 @@ fn get_call_identifier_walks_back_and_falls_back_to_the_queue_argument() {
     assert_eq!(
         caches
             .active
-            .get_call_identifier(&caches.identifiers, 5, "other", 0)
+            .get_call_identifier(&fixture.path, &caches.identifiers, 5, "other", 0)
             .unwrap()
             .name,
         "other"
     );
     assert!(caches
         .active
-        .get_call_identifier(&caches.identifiers, 12, "other", 0)
+        .get_call_identifier(&fixture.path, &caches.identifiers, 12, "other", 0)
         .is_none());
     // QUEUE_REGEX special case (activeFileCache.ts:138-144): `calc` has no
     // identifier, and it is called inside `queue(...)`, so the queue argument
@@ -806,7 +857,7 @@ fn get_call_identifier_walks_back_and_falls_back_to_the_queue_argument() {
     assert_eq!(
         caches
             .active
-            .get_call_identifier(&caches.identifiers, 2, "calc", 2)
+            .get_call_identifier(&fixture.path, &caches.identifiers, 2, "calc", 2)
             .unwrap()
             .name,
         "my_queue"
@@ -839,7 +890,7 @@ fn insert_line_matches_merges_into_column_order() {
     assert_eq!(
         caches
             .active
-            .get_by_line_index(0, fixture.word_start(0, 2))
+            .get_by_line_index(&fixture.path, 0, fixture.word_start(0, 2))
             .unwrap()
             .word,
         "1"
@@ -848,14 +899,18 @@ fn insert_line_matches_merges_into_column_order() {
 
 #[test]
 fn clearing_the_active_cache_drops_everything() {
+    let fixture = script_fixture();
     let mut caches = populated_script_cache();
     caches.active.clear();
     assert!(caches.active.file().is_none());
-    assert!(caches.active.get_block_scope(2).is_none());
-    assert!(caches.active.get_by_line_index(0, 6).is_none());
+    assert!(caches.active.get_block_scope(&fixture.path, 2).is_none());
     assert!(caches
         .active
-        .local_var_names(2, &caches.identifiers)
+        .get_by_line_index(&fixture.path, 0, 6)
+        .is_none());
+    assert!(caches
+        .active
+        .local_var_names(&fixture.path, 2, &caches.identifiers)
         .is_empty());
     assert!(caches.active.all_matches().is_empty());
 }

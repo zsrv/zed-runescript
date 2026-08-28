@@ -17,6 +17,7 @@
 //!   and `prevChar`/`nextChar`/`prevWord`/`lineIndex` are computed accessors —
 //!   see the module docs of [`super`].
 
+use std::path::Path;
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -135,8 +136,10 @@ pub(crate) fn info_comment(line: &str) -> Option<&str> {
 #[derive(Clone, Copy)]
 pub(crate) struct Env<'a> {
     pub identifiers: &'a IdentifierCache,
-    /// Must already be initialised for `ctx.uri`; the reference's
-    /// `activeFileCache.get` guards this with its own file check.
+    /// The file being matched. Every active-file getter takes it and answers
+    /// `None` when the cache belongs to another file — the reference's
+    /// `if (file !== uri.fsPath)` guard (`activeFileCache.ts:166-168`).
+    pub path: &'a Path,
     pub active: &'a ActiveFileCache,
     pub project: &'a ProjectFiles,
 }
@@ -620,7 +623,7 @@ pub(crate) fn get_config_line_match(ctx: &mut Ctx<'_>, env: &Env<'_>) -> Option<
     // `.param default=` and `.enum default=` are typed by their own block.
     let block_signature_type = |position: usize| -> Option<String> {
         env.active
-            .block_scope_identifier(ctx.line_num, env.identifiers)
+            .block_scope_identifier(env.path, ctx.line_num, env.identifiers)
             .and_then(|iden| iden.signature.as_ref())
             .and_then(|signature| signature.params.get(position))
             .map(|param| param.type_name.clone())
@@ -661,10 +664,10 @@ pub(crate) fn get_config_line_match(ctx: &mut Ctx<'_>, env: &Env<'_>) -> Option<
             let source: Option<&Identifier> = match var_args.iden_src {
                 IdenSrc::BlockName => env
                     .active
-                    .block_scope_identifier(ctx.line_num, env.identifiers),
+                    .block_scope_identifier(env.path, ctx.line_num, env.identifiers),
                 IdenSrc::FirstParam => ctx.words.get(1).and_then(|word| {
                     env.active
-                        .item_at(ctx.line_num, word.start, env.identifiers)
+                        .item_at(env.path, ctx.line_num, word.start, env.identifiers)
                         .and_then(|item| item.identifier)
                 }),
             };
@@ -743,7 +746,10 @@ fn switch_case_matcher(ctx: &mut Ctx<'_>, env: &Env<'_>) {
     if ctx.word.value == "default" {
         return ctx.reference(MatchTypeId::Skip);
     }
-    match env.active.get_switch_type(ctx.line_num, ctx.word.brace_depth) {
+    match env
+        .active
+        .get_switch_type(env.path, ctx.line_num, ctx.word.brace_depth)
+    {
         Some(match_id) => ctx.reference(match_id),
         None => ctx.reference(MatchTypeId::Skip),
     }
@@ -779,7 +785,7 @@ fn parameters_matcher(ctx: &mut Ctx<'_>, env: &Env<'_>) {
     if call_name == "return" {
         let returns = env
             .active
-            .block_scope_identifier(ctx.line_num, env.identifiers)
+            .block_scope_identifier(env.path, ctx.line_num, env.identifiers)
             .and_then(|iden| iden.signature.as_ref())
             .map(|signature| signature.returns.clone())
             .unwrap_or_default();
@@ -791,7 +797,13 @@ fn parameters_matcher(ctx: &mut Ctx<'_>, env: &Env<'_>) {
 
     let param_match = env
         .active
-        .get_call_identifier(env.identifiers, ctx.line_num, &call_name, call_name_index)
+        .get_call_identifier(
+            env.path,
+            env.identifiers,
+            ctx.line_num,
+            &call_name,
+            call_name_index,
+        )
         .and_then(|iden| iden.signature.as_ref())
         .and_then(|signature| signature.params.get(param_index))
         .map(|param| param.match_id);

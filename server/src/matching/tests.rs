@@ -212,7 +212,7 @@ fn local_variables_are_scoped_to_their_block() {
     let names = world
         .caches
         .active
-        .local_var_names(2, &world.caches.identifiers);
+        .local_var_names(Path::new("/w/scripts/demo.rs2"), 2, &world.caches.identifiers);
     assert_eq!(names, vec![("count".to_string(), "local variable (int)".to_string())]);
 }
 
@@ -960,5 +960,53 @@ fn a_mesanim_follows_the_p_tag_inside_a_string() {
             row(MatchTypeId::Proc, false, "chatnpc"),
             row(MatchTypeId::Mesanim, false, "happy"),
         ]
+    );
+}
+
+#[test]
+fn single_word_match_refuses_to_read_another_files_active_cache() {
+    let mut world = World::new();
+    // The active cache is left holding `loot.dbtable`, whose block-scope
+    // identifier is the DBTABLE `loot_table`.
+    world.matched(
+        "/w/dbtable/loot.dbtable",
+        "[loot_table]\ncolumn=reward,obj\ncolumn=chance,int",
+    );
+    assert!(world
+        .caches
+        .active
+        .is_for(Path::new("/w/dbtable/loot.dbtable")));
+
+    let line = "column=stolen,obj";
+    let column = line.find("stolen").unwrap() as u32;
+    let resolve = |world: &World, path: &str| {
+        single_word_match(
+            WordMatch {
+                path: &PathBuf::from(path),
+                line,
+                line_num: 1,
+                column,
+                start_state: &Default::default(),
+                declarations_only: false,
+                engine: None,
+            },
+            &world.caches,
+            &world.project,
+            &world.exceptions,
+        )
+    };
+
+    // Control: for the file the cache *is* for, response() finds the table and
+    // prefixes the column.
+    let same_file = resolve(&world, "/w/dbtable/loot.dbtable").expect("column resolves");
+    assert_eq!(same_file.word, "loot_table:stolen");
+    assert_eq!(same_file.context.match_type, MatchTypeId::Dbcolumn);
+
+    // A different file must not borrow `loot_table` — every structural getter
+    // is guarded (activeFileCache.ts:166-168), so there is no block scope and
+    // response() drops the match (matchingEngine.ts:178-187).
+    assert!(
+        resolve(&world, "/w/dbtable/other.dbtable").is_none(),
+        "a stale active cache must not name another file's table"
     );
 }
