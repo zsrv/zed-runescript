@@ -10,6 +10,7 @@ pub mod filetype;
 pub mod grammars;
 pub mod text;
 pub mod tokenizer;
+pub mod types;
 
 /// The name this server reports in `InitializeResult.serverInfo`.
 pub const SERVER_NAME: &str = "runescript-language-server";
