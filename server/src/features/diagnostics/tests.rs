@@ -166,10 +166,7 @@ fn the_range_is_the_word_with_its_end_pushed_one_past() {
     assert_eq!(first, (1, 1, 12), "line, start, inclusive end of the word");
 
     let lsp = super::to_lsp(
-        &RawDiagnostic {
-            range: first,
-            message: "Unknown proc: missing_proc".to_string(),
-        },
+        &RawDiagnostic::new(first, "Unknown proc: missing_proc".to_string()),
         Some("~missing_proc($n);"),
     );
     assert_eq!(lsp.range.start.character, 1);

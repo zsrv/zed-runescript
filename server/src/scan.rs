@@ -25,6 +25,7 @@ use crate::config::Settings;
 use crate::features::diagnostics::RawDiagnostic;
 use crate::filetype::FileKind;
 use crate::gating::advanced_features_enabled_for_type;
+use crate::maps::{MapModel, MapStore};
 use crate::matching::{match_file, FileMatch, MatchResult};
 use crate::text::{split_lines, DocumentStore};
 use crate::tokenizer::{find_file_exception_words, parse_file, ExceptionTrie, Mode, Trie};
@@ -225,6 +226,15 @@ pub trait DiagnosticsStore: Send + Sync {
     /// window close as soon as the last of those files has been rebuilt
     /// instead of waiting the timer out.
     fn suppress_rename(&self, _match_ids: &[MatchTypeId], _paths: &[PathBuf]) {}
+
+    /// `applyDiagnostics` for a `.jm2` file — `mapManager.ts:88-124` (V§13).
+    ///
+    /// **A Task 11 extension of the Task 8 seam**, and the one that module
+    /// anticipated: map warnings are not produced by matching a file — nothing
+    /// matches a `.jm2` — so they arrive here directly, and they carry their
+    /// own source. The store's per-file replace is all that is needed, because
+    /// a map file's *only* diagnostics are these.
+    fn set_map_diagnostics(&self, _path: &Path, _diagnostics: Vec<RawDiagnostic>) {}
 }
 
 /// The `handleFileUpdate` diff — `diagnostics.ts:102-116`.
@@ -273,6 +283,8 @@ pub struct World {
     pub roots: Vec<PathBuf>,
     pub docs: DocumentStore,
     pub caches: Caches,
+    /// The parsed `.jm2` map of every open map document — V§13, Task 11.
+    pub maps: MapStore,
     pub project_files: ProjectFiles,
     pub exceptions: ExceptionTrie,
     pub settings: Settings,
@@ -305,6 +317,7 @@ impl Default for World {
             roots: Vec::new(),
             docs: DocumentStore::new(),
             caches: Caches::new(),
+            maps: MapStore::new(),
             project_files: ProjectFiles::new(),
             exceptions: Trie::new(),
             settings: Settings::default(),
@@ -490,6 +503,19 @@ pub fn full_scan_roots(roots: &[PathBuf], world: &mut World) -> ScanStats {
     }
     world.scanned = true;
 
+    // `clearAll` retracted every published diagnostic, an open map's included,
+    // and nothing re-matches a `.jm2` to put them back — the models are not
+    // rebuilt by a scan, they are owned by the open documents. Re-publish from
+    // the models still held, which also picks up the id cache the scan just
+    // refilled.
+    //
+    // **A departure from the reference**, which keeps one map model for the
+    // active editor and simply loses its warnings until the file is
+    // re-activated.
+    for path in world.maps.paths() {
+        publish_map_diagnostics(&path, world);
+    }
+
     ScanStats {
         files: files.len(),
         identifiers: world.caches.identifiers.len(),
@@ -659,7 +685,82 @@ pub fn create_file(path: &Path, world: &mut World) -> Option<FileUpdate> {
 /// active-file cache holding it.
 pub fn open_document(path: &Path, world: &mut World) -> Option<FileUpdate> {
     world.active_document = Some(path.to_path_buf());
+    // `onActiveDocumentChange` — `eventHandlers.ts:121-128`: a map file is
+    // handled by the map manager and *returns*; nothing else runs for it.
+    if is_map_file(path) {
+        open_map_document(path, world);
+        return None;
+    }
     rebuild_file(path, world)
+}
+
+/// Whether this is a `.jm2` map — `isMapFile` (`mapManager.ts:13-15`).
+pub fn is_map_file(path: &Path) -> bool {
+    FileKind::from_path(path) == Some(FileKind::Jm2)
+}
+
+/// `handleMapFileOpened` — `mapManager.ts:63-77`: the full parse, and the
+/// diagnostics that follow it.
+pub fn open_map_document(path: &Path, world: &mut World) {
+    let Some(text) = world.text_of(path) else {
+        return;
+    };
+    world.maps.insert(path, MapModel::for_file(path, &text));
+    publish_map_diagnostics(path, world);
+}
+
+/// `flushPendingEdits` → `applyIncrementalParse` — `mapManager.ts:181-209`.
+///
+/// `edit` is the `(first, last)` line the accumulated changes touched, in the
+/// current document's coordinates.
+///
+/// `:129-132` — an edit to a map with no model yet is a full open.
+pub fn edit_map_document(path: &Path, world: &mut World, edit: (u32, u32)) {
+    let Some(text) = world.text_of(path) else {
+        return;
+    };
+    if world.maps.get(path).is_none() {
+        open_map_document(path, world);
+        return;
+    }
+    let lines = split_lines(&text);
+    if let Some(model) = world.maps.get_mut(path) {
+        model.update_section(&lines, edit);
+    }
+    publish_map_diagnostics(path, world);
+}
+
+/// `handleMapFileClosed` — `mapManager.ts:146-149`: the model goes, and the
+/// warnings it published go with it.
+pub fn close_map_document(path: &Path, world: &mut World) {
+    if world.maps.remove(path).is_none() {
+        return;
+    }
+    if let Some(observer) = world.observer.clone() {
+        observer.on_file_cleared(path);
+    }
+}
+
+/// Replace a map file's warnings with what its model now says.
+fn publish_map_diagnostics(path: &Path, world: &mut World) {
+    let Some(store) = world.diagnostics.clone() else {
+        return;
+    };
+    // **Correction to the reference**, whose `applyDiagnostics`
+    // (`mapManager.ts:88-124`) consults no setting at all, so
+    // `runescript.diagnostics.enabled = false` silences every warning in the
+    // workspace *except* a map's. Every path into this store honours the
+    // setting — the same correction Task 8 made for `handleFileUpdate` — and
+    // the file is cleared rather than left carrying stale warnings.
+    let diagnostics = match world.settings.diagnostics_enabled {
+        true => world
+            .maps
+            .get(path)
+            .map(|model| model.diagnostics(&world.caches.ids))
+            .unwrap_or_default(),
+        false => Vec::new(),
+    };
+    store.set_map_diagnostics(path, diagnostics);
 }
 
 /// The active document changed — the user typed in `path`.
@@ -683,6 +784,12 @@ pub fn close_document(path: &Path, world: &mut World) {
     if world.active_document.as_deref() == Some(path) {
         world.active_document = None;
     }
+    // `handleMapFileClosed` — `eventHandlers.ts:129`, `mapManager.ts:146-149`.
+    // A no-op for anything that is not an open map; the rest of the close path
+    // still runs, so a `.jm2` that has *also* been deleted leaves the
+    // project-file set and re-raises the unknown-file warnings like any other
+    // resource.
+    close_map_document(path, world);
     // The buffer is gone, so whatever is on disk is the truth again.
     if path.exists() {
         rebuild_file(path, world);

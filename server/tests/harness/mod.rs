@@ -328,14 +328,21 @@ impl Client {
     /// and `initialized` blocks forever. The message is still buffered, so a
     /// test can assert on what was registered.
     fn answer_if_request(&mut self, msg: &Value) {
-        let (Some(id), Some(_)) = (msg.get("id"), msg.get("method")) else {
+        let (Some(id), Some(method)) = (msg.get("id"), msg.get("method")) else {
             return;
         };
         if msg.get("result").is_some() || msg.get("error").is_some() {
             return; // a response, not a request
         }
         let id = id.clone();
-        self.send(json!({ "jsonrpc": "2.0", "id": id, "result": null }));
+        // `window/showDocument` is the one server→client request whose result
+        // has a required field; `null` would come back to the server as a
+        // deserialization error rather than an answer.
+        let result = match method.as_str() {
+            Some("window/showDocument") => json!({ "success": true }),
+            _ => Value::Null,
+        };
+        self.send(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
     }
 
     /// All server→client messages received but not consumed by a request.

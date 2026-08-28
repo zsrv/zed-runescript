@@ -9,14 +9,15 @@
 //! the tags, which is a rendering decision to revisit with real Zed output,
 //! not something to silently diverge on here.
 //!
-//! Not ported: the `isMapFile` branch (`:22-23`, jm2 maps — the map manager is
-//! a later task) and `appendDebug` (`:92-103`, dev mode only).
+//! The `isMapFile` branch (`:22-23`) routes to [`map_hover`]; `appendDebug`
+//! (`:92-103`, dev mode only) is not ported.
 
 use tower_lsp::lsp_types::{Hover, HoverContents, MarkupContent, MarkupKind, Position, Url};
 
 use crate::cache::Identifier;
 use crate::matching::factory::build_from_declaration;
-use crate::scan::World;
+use crate::maps;
+use crate::scan::{self, World};
 use crate::text::to_lsp_range;
 use crate::types::{match_type, HoverItem, MatchTypeId};
 
@@ -28,6 +29,12 @@ pub fn hover(world: &World, uri: &Url, position: Position) -> Option<Hover> {
         return None;
     }
     let request = super::request(world, uri, position)?;
+
+    // `:21-23` — a `.jm2` takes the map branch and none of the rest of
+    // `appendHover`: no active-file item, and no diagnostic suppression.
+    if scan::is_map_file(&request.path) {
+        return map_hover(world, &request);
+    }
 
     // `:50-53` — where a diagnostic already covers the position, the client
     // shows that instead. A no-op until Task 8 installs a store.
@@ -91,6 +98,27 @@ pub fn hover(world: &World, uri: &Url, position: Position) -> Option<Hover> {
             context.word.end + 1,
             request.doc,
         )),
+    })
+}
+
+/// `appendMapHover` — `hoverProvider.ts:38-46` (V§13).
+///
+/// The map branch has no declaration/reference distinction — the id in a map
+/// file is always a reference — so the display list is the match type's
+/// `referenceItems`, and `cert` is never set. The reference also skips the
+/// `hideDisplay` check the normal branch makes; so does this.
+fn map_hover(world: &World, request: &super::Request<'_>) -> Option<Hover> {
+    let (identifier, range) = maps::identifier_at(world, &request.path, request.line, request.col)?;
+    let items = match_type(identifier.match_id).hover.reference_items;
+    if items.is_empty() {
+        return None;
+    }
+    Some(Hover {
+        contents: HoverContents::Markup(MarkupContent {
+            kind: MarkupKind::Markdown,
+            value: render(identifier, items, false),
+        }),
+        range: Some(to_lsp_range(request.line, range.0, range.1, request.doc)),
     })
 }
 

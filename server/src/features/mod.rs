@@ -11,6 +11,7 @@
 //! UTF-16 is carried out of the guard as a [`PendingLocations`] and converted
 //! afterwards. See that type for why.
 
+pub mod code_lens;
 pub mod completion;
 pub mod definition;
 pub mod diagnostics;

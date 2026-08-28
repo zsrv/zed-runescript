@@ -922,3 +922,146 @@ fn rename_over_the_wire() {
     assert!(!stderr.contains("panicked"), "server panicked:\n{stderr}");
     client.shutdown();
 }
+
+// ---------------------------------------------------------------------------
+// Task 11 — jm2 maps
+// ---------------------------------------------------------------------------
+
+const M50_50_JM2: &str = "\
+==== MAP ====
+0 0 0 : h0 f1 u2 o3;1;2
+==== LOC ====
+0 10 20 : 123 10 2
+0 11 21 : 4 22
+==== NPC ====
+0 12 22 : 7
+";
+
+fn map_fixture() -> Fixture {
+    Fixture::new()
+        .file("data/jm2.pack", "0=m50_50\n")
+        .file("data/loc.pack", "4=willow_tree\n")
+        .file("data/willow_tree.loc", "[willow_tree]\nname=Willow tree\n")
+        .file("data/npc.pack", "7=goblin\n")
+        .file("data/goblin.npc", "[goblin]\nname=Goblin\n")
+        .file("data/flo.pack", "2=grass\n3=water\n")
+        .file("data/grass.flo", "[grass]\ncolour=0x1234\n")
+        .file("data/water.flo", "[water]\ncolour=0x4321\n")
+        .file("maps/m50_50.jm2", M50_50_JM2)
+        .build()
+}
+
+/// The whole jm2 surface over the wire: the code lens, the command it carries,
+/// the `window/showDocument` the command produces, hover, definition, and the
+/// `map`-sourced diagnostic.
+#[test]
+fn map_code_lens_command_and_hover_over_the_wire() {
+    let fixture = map_fixture();
+    let mut client = Client::spawn();
+    client.initialize(fixture.root());
+    await_scan(&mut client);
+    let uri = client.open(&fixture.path("maps/m50_50.jm2"), M50_50_JM2, "jm2");
+
+    // The unknown LOC id is published under source `map`.
+    let diagnostics = wait_for_diagnostics(&mut client, &uri).expect("map diagnostics");
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(
+        diagnostics[0].get("message").and_then(|m| m.as_str()),
+        Some("LOC id 123 not found"),
+        "{diagnostics:?}"
+    );
+    assert_eq!(
+        diagnostics[0].get("source").and_then(|s| s.as_str()),
+        Some("map"),
+        "{diagnostics:?}"
+    );
+
+    // The section lenses, cyclic and ending in "Return to top".
+    let lenses = client.request(
+        "textDocument/codeLens",
+        serde_json::json!({ "textDocument": { "uri": uri } }),
+    );
+    let lenses = lenses
+        .as_array()
+        .unwrap_or_else(|| panic!("codeLens must answer with an array: {lenses}"));
+    let titles: Vec<&str> = lenses
+        .iter()
+        .filter_map(|lens| lens.pointer("/command/title").and_then(|t| t.as_str()))
+        .collect();
+    assert_eq!(
+        titles,
+        vec![
+            "Jump to LOC section (line 3)",
+            "Jump to NPC section (line 6)",
+            "Return to top",
+        ],
+        "{lenses:?}"
+    );
+    assert_eq!(
+        lenses[0].pointer("/command/command").and_then(|c| c.as_str()),
+        Some("runescript.jumpToMapSection"),
+        "{lenses:?}"
+    );
+    let arguments = lenses[0]
+        .pointer("/command/arguments")
+        .and_then(|a| a.as_array())
+        .cloned()
+        .unwrap_or_else(|| panic!("the lens must carry [uri, line]: {lenses:?}"));
+    assert_eq!(arguments[0].as_str(), Some(uri.as_str()));
+    assert_eq!(arguments[1].as_u64(), Some(2));
+
+    // Executing it asks the client to reveal that line — LSP-native
+    // navigation, which needs no client-side command support.
+    client.request(
+        "workspace/executeCommand",
+        serde_json::json!({
+            "command": "runescript.jumpToMapSection",
+            "arguments": arguments,
+        }),
+    );
+    let shown = client
+        .buffered()
+        .into_iter()
+        .find(|msg| msg.get("method").and_then(|m| m.as_str()) == Some("window/showDocument"))
+        .unwrap_or_else(|| {
+            panic!(
+                "executeCommand must send window/showDocument: {:?}",
+                client.buffered()
+            )
+        });
+    assert_eq!(
+        shown.pointer("/params/uri").and_then(|u| u.as_str()),
+        Some(uri.as_str()),
+        "{shown}"
+    );
+    assert_eq!(
+        shown.pointer("/params/selection/start/line").and_then(|l| l.as_u64()),
+        Some(2),
+        "{shown}"
+    );
+    assert_eq!(
+        shown.pointer("/params/takeFocus").and_then(|t| t.as_bool()),
+        Some(true),
+        "{shown}"
+    );
+
+    // Hover and definition, on the id column of `0 11 21 : 4 22`.
+    let position = serde_json::json!({ "line": 4, "character": 10 });
+    let hover = hover_at(&mut client, &uri, position.clone());
+    let value = hover
+        .pointer("/contents/value")
+        .and_then(|v| v.as_str())
+        .unwrap_or_else(|| panic!("hover over a map id: {hover}"));
+    assert!(value.starts_with("<b>LOC</b>&ensp;willow_tree [4]"), "{value}");
+
+    let definition = client.request("textDocument/definition", text_position(&uri, position));
+    assert_eq!(
+        definition.get("uri").and_then(|u| u.as_str()),
+        Some(fixture.uri("data/willow_tree.loc").as_str()),
+        "{definition}"
+    );
+
+    let stderr = client.stderr();
+    assert!(!stderr.contains("panicked"), "server panicked:\n{stderr}");
+    client.shutdown();
+}

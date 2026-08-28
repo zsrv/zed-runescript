@@ -27,10 +27,10 @@
 //! Not here, deliberately:
 //!
 //! * the jm2 map diagnostics, which carry source `'map'` and come from the map
-//!   manager (V§13) — Task 11. They would arrive as a third check producing
-//!   [`RawDiagnostic`]s for a `.jm2` file; the store's per-file replace is the
-//!   seam, and only the hard-coded [`SOURCE`] would have to become a field of
-//!   `RawDiagnostic`.
+//!   manager (V§13). **Task 11 landed them** exactly where this said they
+//!   would go: [`RawDiagnostic::source`] became a field, and they reach the
+//!   store through [`DiagnosticsStore::set_map_diagnostics`] — a per-file
+//!   replace, since a `.jm2` file is never matched and so carries no others.
 //! * the suspend/flush machinery (`diagnostics.ts:25-26, 59-68, 100, 118,
 //!   151-170`). Every one of its guards asks `renameTracking` whether a rename
 //!   is mid-flight, so that the intermediate states of a multi-file rename do
@@ -55,6 +55,10 @@ use crate::types::{all_match_types, match_type, MatchTypeId};
 /// `newDiagnostic.source = 'runescript'` — `diagnostics.ts:91`.
 pub const SOURCE: &str = "runescript";
 
+/// `diag.source = 'map'` — `mapManager.ts:100, 109, 117`: the jm2 map
+/// diagnostics (V§13) travel through this same store under their own source.
+pub const MAP_SOURCE: &str = "map";
+
 /// `diagnosticsSuppressionMs` — `renameTracking.ts:14`.
 pub const SUPPRESSION_WINDOW: Duration = Duration::from_millis(15_000);
 
@@ -68,6 +72,30 @@ pub const SUPPRESSION_WINDOW: Duration = Duration::from_millis(15_000);
 pub struct RawDiagnostic {
     pub range: RefRange,
     pub message: String,
+    /// **The Task 11 extension this module anticipated**: the two checks below
+    /// publish under [`SOURCE`], the map manager under [`MAP_SOURCE`], and the
+    /// store carries whichever the producer chose through to the wire.
+    pub source: &'static str,
+}
+
+impl RawDiagnostic {
+    /// One of this module's own warnings — source `runescript`.
+    pub fn new(range: RefRange, message: String) -> RawDiagnostic {
+        RawDiagnostic {
+            range,
+            message,
+            source: SOURCE,
+        }
+    }
+
+    /// One of the map manager's — source `map` (V§13).
+    pub fn map(range: RefRange, message: String) -> RawDiagnostic {
+        RawDiagnostic {
+            range,
+            message,
+            source: MAP_SOURCE,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -163,10 +191,10 @@ fn build(matches: &[MatchResult], cx: &RebuildContext<'_>) -> Built {
                 && !result.context.declaration
                 && identifier.declaration.is_none()
             {
-                built.diagnostics.push(RawDiagnostic {
+                built.diagnostics.push(RawDiagnostic::new(
                     range,
-                    message: unknown_identifier_message(result.context.match_type, &result.word),
-                });
+                    unknown_identifier_message(result.context.match_type, &result.word),
+                ));
                 // `:31` — keyed by `resolveIdentifierKey(context.word.value,
                 // matchType)`, which is the word after normalization: the same
                 // key the identifier cache is keyed by.
@@ -180,10 +208,9 @@ fn build(matches: &[MatchResult], cx: &RebuildContext<'_>) -> Built {
         if match_type.file_name_post() {
             let file_key = file_key_of(&result.word, result.context.match_type);
             if !cx.project_files.exists(&file_key) {
-                built.diagnostics.push(RawDiagnostic {
-                    range,
-                    message: unknown_file_message(&file_key),
-                });
+                built
+                    .diagnostics
+                    .push(RawDiagnostic::new(range, unknown_file_message(&file_key)));
                 built.file_keys.push((file_key, range));
             }
         }
@@ -456,13 +483,7 @@ impl Diagnostics {
                 if inner.has_range(path, *range) {
                     continue;
                 }
-                inner.add(
-                    path,
-                    RawDiagnostic {
-                        range: *range,
-                        message: message.to_string(),
-                    },
-                );
+                inner.add(path, RawDiagnostic::new(*range, message.to_string()));
                 file(&mut inner, path, *range);
             }
         }
@@ -651,6 +672,14 @@ impl DiagnosticsStore for Diagnostics {
     fn suppress_rename(&self, match_ids: &[MatchTypeId], paths: &[PathBuf]) {
         self.lock().suppress_rename(match_ids, paths);
     }
+
+    /// The map manager's `setCustomDiagnostics(uri, list)` —
+    /// `mapManager.ts:123`. A `.jm2` file is never matched, so its published
+    /// set is exactly what the map model produced, and replacing it wholesale
+    /// is both the retraction and the update.
+    fn set_map_diagnostics(&self, path: &Path, diagnostics: Vec<RawDiagnostic>) {
+        self.lock().publish(path, diagnostics);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -762,7 +791,7 @@ fn to_lsp(raw: &RawDiagnostic, line_text: Option<&str>) -> Diagnostic {
             },
         },
         severity: Some(DiagnosticSeverity::WARNING),
-        source: Some(SOURCE.to_string()),
+        source: Some(raw.source.to_string()),
         message: raw.message.clone(),
         ..Diagnostic::default()
     }

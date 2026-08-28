@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use serde_json::Value;
 use tokio::sync::RwLock;
 use tokio::task::JoinHandle;
 use tower_lsp::jsonrpc::{self, Result};
@@ -57,6 +58,11 @@ pub struct Backend {
     /// The in-flight debounced rebuild of each edited document
     /// (`eventHandlers.ts:87` — `clearTimeout(pendingTimer)`).
     debounced: Arc<Mutex<HashMap<Url, JoinHandle<()>>>>,
+    /// `pendingStartLine` / `pendingEndLine` — `mapManager.ts:26-27`: the
+    /// widest line span the edits to each `.jm2` have touched since its last
+    /// re-parse, accumulated across the debounce window and consumed when it
+    /// fires.
+    map_edits: Arc<Mutex<HashMap<Url, (u32, u32)>>>,
 }
 
 impl Backend {
@@ -65,6 +71,7 @@ impl Backend {
             client,
             world: Arc::new(RwLock::new(World::new())),
             debounced: Arc::new(Mutex::new(HashMap::new())),
+            map_edits: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -166,12 +173,33 @@ impl Backend {
             return false;
         };
         let world = Arc::clone(&self.world);
+        // A map's pending work is its section re-parse, not a rebuild — see
+        // [`Backend::did_change`].
+        let map_edit = self.take_map_edit(uri, &path);
         let _ = tokio::task::spawn_blocking(move || {
-            scan::rebuild_file(&path, &mut world.blocking_write());
+            let mut guard = world.blocking_write();
+            match map_edit {
+                Some(edit) => scan::edit_map_document(&path, &mut guard, edit),
+                None if scan::is_map_file(&path) => {}
+                None => {
+                    scan::rebuild_file(&path, &mut guard);
+                }
+            }
         })
         .await;
         self.publish_diagnostics().await;
         true
+    }
+
+    /// Consume the line span a `.jm2`'s edits have accumulated, if it is one.
+    fn take_map_edit(&self, uri: &Url, path: &Path) -> Option<(u32, u32)> {
+        if !scan::is_map_file(path) {
+            return None;
+        }
+        self.map_edits
+            .lock()
+            .ok()
+            .and_then(|mut pending| pending.remove(uri))
     }
 
     /// The write phase of a rename: the cache bookkeeping the reference does
@@ -295,7 +323,13 @@ fn is_git_head(path: &Path) -> bool {
 ///
 /// Deliberately absent (later tasks add them, and advertising a capability we
 /// cannot yet serve is worse than staying quiet): `semanticTokensProvider`
-/// (needs the Task 12 legend), `codeLensProvider`, `executeCommandProvider`.
+/// (needs the Task 12 legend).
+///
+/// `codeLensProvider` and `executeCommandProvider` arrived together in Task 11
+/// and are inseparable: a lens carries a `Command`, and Zed will only execute
+/// a command the server has advertised (Z§B). The command is executed *here*
+/// — the handler answers by asking the client to reveal the target line — so
+/// the pair needs nothing on the client side.
 pub fn server_capabilities() -> ServerCapabilities {
     ServerCapabilities {
         text_document_sync: Some(TextDocumentSyncCapability::Kind(TextDocumentSyncKind::FULL)),
@@ -322,6 +356,15 @@ pub fn server_capabilities() -> ServerCapabilities {
         }),
         inlay_hint_provider: Some(OneOf::Left(true)),
         color_provider: Some(ColorProviderCapability::Simple(true)),
+        // `resolve_provider` is omitted rather than `Some(false)`: every lens
+        // is complete when it is sent, and Zed reads `false` as unsupported.
+        code_lens_provider: Some(CodeLensOptions {
+            resolve_provider: None,
+        }),
+        execute_command_provider: Some(ExecuteCommandOptions {
+            commands: vec![features::code_lens::JUMP_TO_MAP_SECTION.to_string()],
+            work_done_progress_options: WorkDoneProgressOptions::default(),
+        }),
         workspace: Some(WorkspaceServerCapabilities {
             workspace_folders: Some(WorkspaceFoldersServerCapabilities {
                 supported: Some(true),
@@ -509,6 +552,68 @@ impl LanguageServer for Backend {
             .await)
     }
 
+    /// `textDocument/codeLens` — the `.jm2` section jumps (V§13).
+    async fn code_lens(&self, params: CodeLensParams) -> Result<Option<Vec<CodeLens>>> {
+        let uri = params.text_document.uri;
+        let lenses = self
+            .read_world(move |world| features::code_lens::code_lens(world, &uri))
+            .await;
+        Ok(Some(lenses))
+    }
+
+    /// `workspace/executeCommand` — the other half of the code lens.
+    ///
+    /// `jumpToMapSection` (`commands.ts:98-104`) moves the editor's selection
+    /// and reveals it. A server cannot touch the editor, so it asks:
+    /// `window/showDocument` with a selection at the target line is the
+    /// LSP-native form of exactly that, and it needs no client-side command
+    /// implementation — which is what makes the lens work in Zed.
+    ///
+    /// A failure to show is logged, not returned: the user asked to jump, and
+    /// an error dialog would be a worse answer than a line that did not move.
+    async fn execute_command(&self, params: ExecuteCommandParams) -> Result<Option<Value>> {
+        if params.command != features::code_lens::JUMP_TO_MAP_SECTION {
+            self.client
+                .log_message(
+                    MessageType::WARNING,
+                    format!("unknown command: {}", params.command),
+                )
+                .await;
+            return Ok(None);
+        }
+        let Some((uri, line)) = features::code_lens::jump_target(&params.arguments) else {
+            self.client
+                .log_message(
+                    MessageType::WARNING,
+                    format!(
+                        "{} needs [uri, line], got {:?}",
+                        params.command, params.arguments
+                    ),
+                )
+                .await;
+            return Ok(None);
+        };
+        let at = Position { line, character: 0 };
+        if let Err(error) = self
+            .client
+            .show_document(ShowDocumentParams {
+                uri,
+                external: None,
+                take_focus: Some(true),
+                selection: Some(Range { start: at, end: at }),
+            })
+            .await
+        {
+            self.client
+                .log_message(
+                    MessageType::WARNING,
+                    format!("the client would not reveal the map section ({error})"),
+                )
+                .await;
+        }
+        Ok(None)
+    }
+
     /// `prepareRename` — V§8. Cache-only, so it runs entirely under the read
     /// guard; the refusals are the reference's error strings, verbatim.
     ///
@@ -667,8 +772,24 @@ impl LanguageServer for Backend {
         };
         let uri = params.text_document.uri;
         let path = uri.to_file_path().ok();
+        let is_map = path.as_deref().is_some_and(scan::is_map_file);
         {
             let mut world = self.world.write().await;
+            // `handleMapFileEdited` — `mapManager.ts:126-144`: widen this
+            // map's pending line span before the buffer is replaced, since
+            // full sync gives us the two texts and no ranges.
+            if is_map {
+                let touched = world
+                    .docs
+                    .borrow(&uri)
+                    .and_then(|doc| crate::maps::changed_line_range(&doc.text, &change.text));
+                if let (Some((start, end)), Ok(mut pending)) = (touched, self.map_edits.lock()) {
+                    let widened = pending.get(&uri).map_or((start, end), |(from, until)| {
+                        (start.min(*from), end.max(*until))
+                    });
+                    pending.insert(uri.clone(), widened);
+                }
+            }
             world
                 .docs
                 .change(&uri, change.text, params.text_document.version);
@@ -688,11 +809,31 @@ impl LanguageServer for Backend {
         // after the last keystroke, and let a newer edit supersede this one.
         let world = Arc::clone(&self.world);
         let client = self.client.clone();
+        let map_edits = Arc::clone(&self.map_edits);
+        let pending_uri = uri.clone();
         let task = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(DEBOUNCE_MS)).await;
+            // `flushPendingEdits` — `mapManager.ts:181-195`: the accumulated
+            // span is taken here, so an edit that arrives first and a rebuild
+            // that is superseded cannot lose it.
+            let map_edit = is_map
+                .then(|| {
+                    map_edits
+                        .lock()
+                        .ok()
+                        .and_then(|mut pending| pending.remove(&pending_uri))
+                })
+                .flatten();
             let held = Arc::clone(&world);
             let _ = tokio::task::spawn_blocking(move || {
-                scan::rebuild_file(&path, &mut held.blocking_write());
+                let mut guard = held.blocking_write();
+                match map_edit {
+                    Some(edit) => scan::edit_map_document(&path, &mut guard, edit),
+                    None if is_map => {}
+                    None => {
+                        scan::rebuild_file(&path, &mut guard);
+                    }
+                }
             })
             .await;
             // The debounced path publishes like every other rebuild.
@@ -717,6 +858,11 @@ impl LanguageServer for Backend {
             .and_then(|mut pending| pending.remove(&uri))
         {
             task.abort();
+        }
+        // Whatever that task would have re-parsed goes with it: the model is
+        // about to be dropped.
+        if let Ok(mut pending) = self.map_edits.lock() {
+            pending.remove(&uri);
         }
         let path = uri.to_file_path().ok();
         self.world.write().await.docs.close(&uri);
@@ -827,7 +973,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn advertises_exactly_the_task_1_capabilities() {
+    fn advertises_exactly_the_capabilities_implemented_so_far() {
         let caps = server_capabilities();
 
         assert!(matches!(
@@ -875,10 +1021,29 @@ mod tests {
         );
         assert_eq!(signature.retrigger_characters, Some(vec![",".to_string()]));
 
+        // **Task 11, per the controller's capability-growth ruling.** This
+        // assertion existed to stop a capability being advertised before
+        // anything could serve it; the map code lens and its command are now
+        // served, so the two are flipped to an *exact* set — a lens the client
+        // can invoke needs `executeCommandProvider` to name the command, since
+        // Zed will only execute commands the server advertises (Z§B).
+        let lens = caps.code_lens_provider.expect("code lens advertised");
+        assert_eq!(
+            lens.resolve_provider, None,
+            "no resolve step: every lens is complete when it is sent, and Zed \
+             reads `Some(false)` as unsupported"
+        );
+        let commands = caps
+            .execute_command_provider
+            .expect("executeCommand advertised");
+        assert_eq!(
+            commands.commands,
+            vec![features::code_lens::JUMP_TO_MAP_SECTION.to_string()],
+            "exactly the commands this server can execute, and no others"
+        );
+
         // Not yet implemented — must stay unadvertised.
         assert!(caps.semantic_tokens_provider.is_none());
-        assert!(caps.code_lens_provider.is_none());
-        assert!(caps.execute_command_provider.is_none());
     }
 
     #[test]
@@ -1136,6 +1301,88 @@ mod tests {
                 },
                 placeholder: "a_proc".to_string(),
             }
+        );
+    }
+
+    /// The map half of the debounced `didChange` pipeline — V§13,
+    /// `mapManager.ts:126-144, 181-209`.
+    ///
+    /// An edit to a `.jm2` never reaches `rebuild_file` (nothing matches a map
+    /// file); what it drives instead is a section re-parse, and the warnings
+    /// that come out of it. The line span the reference reads off the change
+    /// event is recovered here from the two texts, because full sync carries
+    /// no ranges.
+    #[tokio::test]
+    async fn a_map_edit_reparses_the_section_and_republishes() {
+        let dir = tempfile::Builder::new()
+            .prefix("runescript-map-edit-")
+            .tempdir()
+            .expect("tempdir");
+        let write = |rel: &str, text: &str| {
+            let path = dir.path().join(rel);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            std::fs::write(&path, text).expect("write");
+            path
+        };
+        write("data/loc.pack", "4=willow_tree\n");
+        write("data/willow_tree.loc", "[willow_tree]\nname=Willow tree\n");
+        let text = "==== MAP ====\n0 0 0 : h0\n==== LOC ====\n0 10 20 : 123\n";
+        let map = write("maps/m50_50.jm2", text);
+        let uri = Url::from_file_path(&map).expect("absolute");
+
+        let (service, _socket) = tower_lsp::LspService::new(Backend::new);
+        let backend = service.inner();
+        let store = {
+            let mut world = backend.world.write().await;
+            world.roots = vec![dir.path().to_path_buf()];
+            let store = features::diagnostics::Diagnostics::install(&mut world);
+            let roots = world.roots.clone();
+            scan::full_scan_roots(&roots, &mut world);
+            world.docs.open(uri.clone(), text.to_string(), 1);
+            scan::open_document(&map, &mut world);
+            store
+        };
+        assert_eq!(
+            store
+                .published_for(&map)
+                .iter()
+                .map(|d| d.message.clone())
+                .collect::<Vec<_>>(),
+            vec!["LOC id 123 not found".to_string()],
+            "the open parses the map and publishes its warnings"
+        );
+
+        // The user fixes the id.
+        let edited = text.replace("0 10 20 : 123", "0 10 20 : 4");
+        backend
+            .did_change(DidChangeTextDocumentParams {
+                text_document: VersionedTextDocumentIdentifier {
+                    uri: uri.clone(),
+                    version: 2,
+                },
+                content_changes: vec![TextDocumentContentChangeEvent {
+                    range: None,
+                    range_length: None,
+                    text: edited,
+                }],
+            })
+            .await;
+        assert_eq!(
+            store.published_for(&map).len(),
+            1,
+            "the re-parse is still 150ms out"
+        );
+
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(
+            store.published_for(&map).is_empty(),
+            "the warning is retracted once the section is re-parsed"
+        );
+        let world = backend.world.read().await;
+        let model = world.maps.get(&map).expect("the map model");
+        assert_eq!(
+            model.entries().map(|entry| entry.id).collect::<Vec<_>>(),
+            vec![4]
         );
     }
 
