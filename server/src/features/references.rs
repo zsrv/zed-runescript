@@ -1,9 +1,11 @@
 //! `textDocument/references` — `src/provider/referenceProvider.ts`.
 
-use tower_lsp::lsp_types::{Location, Position, Url};
+use tower_lsp::lsp_types::{Position, Url};
 
 use crate::scan::World;
 use crate::types::match_type;
+
+use super::PendingLocations;
 
 /// `provideReferences` — `referenceProvider.ts:8-41`.
 ///
@@ -11,15 +13,18 @@ use crate::types::match_type;
 /// (`identifierCache.ts:83`), so it is already in the list; LSP's
 /// `context.includeDeclaration` is honoured by dropping it again, which the
 /// reference has no equivalent of — VS Code always asks with the declaration
-/// included.
+/// included. It is dropped from the *raw* ranges, before anything is read, so
+/// asking without the declaration never opens the declaring file.
+///
+/// The answer comes back unconverted: see [`PendingLocations`].
 pub fn references(
     world: &World,
     uri: &Url,
     position: Position,
     include_declaration: bool,
-) -> Vec<Location> {
-    let Some(request) = super::resolve(world, uri, position) else {
-        return Vec::new();
+) -> PendingLocations {
+    let Some(request) = super::request(world, uri, position) else {
+        return PendingLocations::default();
     };
 
     // `:13-16` — the active file's match, for a cached type only.
@@ -29,34 +34,30 @@ pub fn references(
         request.col,
         &world.caches.identifiers,
     ) else {
-        return Vec::new();
+        return PendingLocations::default();
     };
     let match_type = match_type(item.result.context.match_type);
     if match_type.noop || !match_type.cache {
-        return Vec::new();
+        return PendingLocations::default();
     }
 
     // `:19-21` — no identifier, no references.
     let Some(identifier) = item.identifier else {
-        return Vec::new();
+        return PendingLocations::default();
     };
 
-    // `:24-33` — every encoded reference of every file, decoded.
-    let mut locations = super::locations(world, &identifier.references);
+    // `:24-33` — every encoded reference of every file.
+    let mut locations = PendingLocations::all(world, &identifier.references);
 
     // `:36-38` — standing on a declaration that nothing else uses, there is
     // nothing worth showing.
     if item.result.context.declaration && locations.len() == 1 {
-        return Vec::new();
+        return PendingLocations::default();
     }
 
     if !include_declaration {
-        if let Some(declaration) = identifier
-            .declaration
-            .as_ref()
-            .and_then(|(path, range)| super::location(world, path, *range))
-        {
-            locations.retain(|location| *location != declaration);
+        if let Some((path, range)) = &identifier.declaration {
+            locations.without(path, *range);
         }
     }
     locations

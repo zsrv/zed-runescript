@@ -27,7 +27,7 @@ pub fn hover(world: &World, uri: &Url, position: Position) -> Option<Hover> {
     if !world.settings.hover_enabled {
         return None;
     }
-    let request = super::resolve(world, uri, position)?;
+    let request = super::request(world, uri, position)?;
 
     // `:50-53` — where a diagnostic already covers the position, the client
     // shows that instead. A no-op until Task 8 installs a store.
@@ -89,7 +89,7 @@ pub fn hover(world: &World, uri: &Url, position: Position) -> Option<Hover> {
             request.line,
             context.word.start,
             context.word.end + 1,
-            &request.doc,
+            request.doc,
         )),
     })
 }

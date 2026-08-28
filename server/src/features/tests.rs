@@ -5,14 +5,14 @@
 //! scanned workspace, through the LSP boundary — UTF-16 positions in, UTF-16
 //! ranges out.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use tower_lsp::lsp_types::{HoverContents, MarkupKind, Position, Range, Url};
+use tower_lsp::lsp_types::{HoverContents, Location, MarkupKind, Position, Range, Url};
 
-use super::{definition::definition, hover, references::references};
-use crate::cache::{Identifier, SigParam, Signature};
+use super::{definition::definition, hover, references::references, PendingLocations};
+use crate::cache::{Identifier, RefRange, SigParam, Signature};
 use crate::scan::{self, DiagnosticsStore, World};
 use crate::types::{HoverItem, MatchTypeId};
 
@@ -47,9 +47,13 @@ const B_RS2: &str = "\
 mes(\"héllü\"); return(~a_proc($n));
 ";
 
+/// Never opened by these tests, and its reference to `a_proc` sits behind two
+/// two-byte characters — so it is what proves the *deferred* conversion, the
+/// one that happens after the world lock has been dropped.
 const C_RS2: &str = "\
 [proc,spawn_goblin]()
 npc_add(goblin, 0_50_50_0_0, 100);
+mes(\"héllü\"); ~a_proc(1);
 ";
 
 /// `vislevel` is not one of NPC's `configInclusions`, so it must not reach the
@@ -104,14 +108,22 @@ impl Fixture {
         path
     }
 
-    /// A scanned world with `rel` as the active document, which is what makes
-    /// the active-file cache hold it.
+    /// A scanned world with `rel` opened, exactly as `did_open` opens it: the
+    /// buffer goes into the document store *and* the file becomes the active
+    /// document, which is what makes the active-file cache hold it.
     fn scanned(&self, rel: &str) -> World {
         let mut world = World::new();
         world.roots = vec![self.root().to_path_buf()];
         scan::full_scan(self.root(), &mut world);
-        scan::open_document(&self.path(rel), &mut world);
+        self.open(&mut world, rel);
         world
+    }
+
+    fn open(&self, world: &mut World, rel: &str) {
+        let path = self.path(rel);
+        let text = std::fs::read_to_string(&path).expect("read fixture");
+        world.docs.open(self.url(rel), text, 1);
+        scan::open_document(&path, world);
     }
 }
 
@@ -126,6 +138,22 @@ fn pos_of(text: &str, line: u32, needle: &str) -> Position {
         line,
         character: line_text[..byte].encode_utf16().count() as u32,
     }
+}
+
+/// The handler's two phases for definition: read under the world lock, then
+/// convert once it has been dropped. Every test goes through these, so none of
+/// them can accidentally assert on a half-finished answer.
+fn definition_at(world: &World, uri: &Url, position: Position) -> Option<Location> {
+    definition(world, uri, position).and_then(PendingLocations::resolve_one)
+}
+
+fn references_at(
+    world: &World,
+    uri: &Url,
+    position: Position,
+    include_declaration: bool,
+) -> Vec<Location> {
+    references(world, uri, position, include_declaration).resolve()
 }
 
 fn markdown(hover: &tower_lsp::lsp_types::Hover) -> String {
@@ -393,8 +421,8 @@ fn hover_obeys_its_setting_and_the_advanced_features_gate() {
     // gate applies to the other two features as well.
     world.roots.clear();
     assert!(hover::hover(&world, &uri, position).is_none());
-    assert!(definition(&world, &uri, position).is_none());
-    assert!(references(&world, &uri, position, true).is_empty());
+    assert!(definition_at(&world, &uri, position).is_none());
+    assert!(references_at(&world, &uri, position, true).is_empty());
 }
 
 #[test]
@@ -408,8 +436,8 @@ fn a_file_that_is_not_the_active_one_answers_nothing() {
     let position = pos_of(A_RS2, 1, "a_proc");
 
     assert!(hover::hover(&world, &uri, position).is_none());
-    assert!(definition(&world, &uri, position).is_none());
-    assert!(references(&world, &uri, position, true).is_empty());
+    assert!(definition_at(&world, &uri, position).is_none());
+    assert!(references_at(&world, &uri, position, true).is_empty());
 }
 
 // --------------------------------------------------------------------------
@@ -423,7 +451,7 @@ fn definition_goes_from_the_reference_to_the_declaration() {
     let uri = fixture.url("scripts/b.rs2");
 
     let location =
-        definition(&world, &uri, pos_of(B_RS2, 1, "a_proc")).expect("a_proc has a declaration");
+        definition_at(&world, &uri, pos_of(B_RS2, 1, "a_proc")).expect("a_proc has a declaration");
     assert_eq!(location.uri, fixture.url("scripts/a.rs2"));
     // `[proc,a_proc]` on line 1 of a.rs2, the word alone, end exclusive.
     let start = pos_of(A_RS2, 1, "a_proc");
@@ -448,7 +476,7 @@ fn definition_on_a_declaration_stays_where_it_is() {
     let uri = fixture.url("scripts/a.rs2");
     let position = pos_of(A_RS2, 1, "a_proc");
 
-    let location = definition(&world, &uri, position).expect("a declaration answers itself");
+    let location = definition_at(&world, &uri, position).expect("a declaration answers itself");
     assert_eq!(location.uri, uri);
     assert_eq!(
         location.range,
@@ -467,8 +495,8 @@ fn definition_of_a_non_cached_match_type_is_nothing() {
     let world = fixture.scanned("scripts/c.rs2");
     let uri = fixture.url("scripts/c.rs2");
     let position = pos_of(C_RS2, 1, "0_50_50_0_0");
-    assert!(definition(&world, &uri, position).is_none());
-    assert!(references(&world, &uri, position, true).is_empty());
+    assert!(definition_at(&world, &uri, position).is_none());
+    assert!(references_at(&world, &uri, position, true).is_empty());
     assert!(hover::hover(&world, &uri, position).is_some());
 }
 
@@ -483,44 +511,52 @@ fn references_list_the_declaration_and_every_use() {
     let a = fixture.url("scripts/a.rs2");
     let b = fixture.url("scripts/b.rs2");
 
-    let found = references(&world, &a, pos_of(A_RS2, 1, "a_proc"), true);
-    let decl_start = pos_of(A_RS2, 1, "a_proc");
-    let ref_start = pos_of(B_RS2, 1, "a_proc");
+    let c = fixture.url("scripts/c.rs2");
+
+    let found = references_at(&world, &a, pos_of(A_RS2, 1, "a_proc"), true);
+    let word = |text: &str, line: u32| {
+        let start = pos_of(text, line, "a_proc");
+        Range {
+            start,
+            end: Position {
+                line,
+                character: start.character + 6,
+            },
+        }
+    };
     assert_eq!(
         found,
         vec![
-            tower_lsp::lsp_types::Location {
+            // The declaration in a.rs2 (open), then b.rs2 (open), then c.rs2
+            // — which is *not* open, and whose columns were therefore
+            // converted after the world lock was dropped.
+            Location {
                 uri: a.clone(),
-                range: Range {
-                    start: decl_start,
-                    end: Position {
-                        line: 1,
-                        character: decl_start.character + 6
-                    }
-                }
+                range: word(A_RS2, 1)
             },
-            tower_lsp::lsp_types::Location {
+            Location {
                 uri: b,
-                range: Range {
-                    start: ref_start,
-                    end: Position {
-                        line: 1,
-                        character: ref_start.character + 6
-                    }
-                }
+                range: word(B_RS2, 1)
+            },
+            Location {
+                uri: c,
+                range: word(C_RS2, 2)
             },
         ]
     );
 
-    // The b.rs2 reference sits after two two-byte characters, so its UTF-16
-    // column is two below its byte column — the outgoing conversion is real.
-    let byte_col = B_RS2
-        .lines()
-        .nth(1)
-        .expect("line 1")
-        .find("a_proc")
-        .expect("the reference") as u32;
-    assert_eq!(ref_start.character + 2, byte_col);
+    // Both non-declaration references sit after two two-byte characters, so
+    // their UTF-16 columns are two below their byte ones — the outgoing
+    // conversion is real, from an open buffer and from disk alike.
+    let byte_col = |text: &str, line: usize| {
+        text.lines()
+            .nth(line)
+            .expect("line")
+            .find("a_proc")
+            .expect("the reference") as u32
+    };
+    assert_eq!(found[1].range.start.character + 2, byte_col(B_RS2, 1));
+    assert_eq!(found[2].range.start.character + 2, byte_col(C_RS2, 2));
 }
 
 #[test]
@@ -529,11 +565,18 @@ fn references_honour_include_declaration() {
     let world = fixture.scanned("scripts/b.rs2");
     let uri = fixture.url("scripts/b.rs2");
 
-    let with = references(&world, &uri, pos_of(B_RS2, 1, "a_proc"), true);
-    let without = references(&world, &uri, pos_of(B_RS2, 1, "a_proc"), false);
-    assert_eq!(with.len(), 2);
-    assert_eq!(without.len(), 1, "the declaration site is dropped");
-    assert_eq!(without[0].uri, uri);
+    let with = references_at(&world, &uri, pos_of(B_RS2, 1, "a_proc"), true);
+    let without = references_at(&world, &uri, pos_of(B_RS2, 1, "a_proc"), false);
+    assert_eq!(with.len(), 3);
+    assert_eq!(without.len(), 2, "the declaration site is dropped");
+    assert!(!without
+        .iter()
+        .any(|location| location.uri == fixture.url("scripts/a.rs2")));
+
+    // The declaration is dropped from the *raw* ranges, so its file is never
+    // even looked at: the pending answer holds two files, not three.
+    let pending = references(&world, &uri, pos_of(B_RS2, 1, "a_proc"), false);
+    assert_eq!(pending.len(), 2);
 }
 
 #[test]
@@ -542,27 +585,34 @@ fn a_declaration_with_no_other_use_has_no_references() {
     let fixture = Fixture::build();
     let world = fixture.scanned("scripts/a.rs2");
     let uri = fixture.url("scripts/a.rs2");
-    assert!(references(&world, &uri, pos_of(A_RS2, 5, "other_proc"), true).is_empty());
+    assert!(references_at(&world, &uri, pos_of(A_RS2, 5, "other_proc"), true).is_empty());
 }
 
 // --------------------------------------------------------------------------
 // shared plumbing
 // --------------------------------------------------------------------------
 
+/// `identifier.references`, built by hand.
+type Refs = HashMap<PathBuf, BTreeSet<RefRange>>;
+
+fn refs(entries: &[(PathBuf, &[RefRange])]) -> Refs {
+    entries
+        .iter()
+        .map(|(path, ranges)| (path.clone(), ranges.iter().copied().collect()))
+        .collect()
+}
+
 #[test]
 fn locations_are_grouped_sorted_and_utf16_converted() {
     let fixture = Fixture::build();
     let world = fixture.scanned("scripts/b.rs2");
 
-    let mut references: std::collections::HashMap<PathBuf, BTreeSet<(u32, u32, u32)>> =
-        std::collections::HashMap::new();
-    references.insert(
-        fixture.path("scripts/b.rs2"),
-        BTreeSet::from([(1, 4, 6), (0, 1, 4)]),
-    );
-    references.insert(fixture.path("scripts/a.rs2"), BTreeSet::from([(1, 1, 4)]));
+    let references = refs(&[
+        (fixture.path("scripts/b.rs2"), &[(1, 4, 6), (0, 1, 4)]),
+        (fixture.path("scripts/a.rs2"), &[(1, 1, 4)]),
+    ]);
 
-    let locations = super::locations(&world, &references);
+    let locations = PendingLocations::all(&world, &references).resolve();
     let uris: Vec<&str> = locations.iter().map(|l| l.uri.as_str()).collect();
     assert_eq!(
         uris,
@@ -578,6 +628,71 @@ fn locations_are_grouped_sorted_and_utf16_converted() {
     // start — UTF-16 6, not 7.
     assert_eq!(locations[2].range.start.character, 4);
     assert_eq!(locations[2].range.end.character, 6);
+}
+
+/// The whole point of [`PendingLocations`]: the phase that runs under the
+/// world's read lock must not touch the filesystem.
+///
+/// Proved by deleting the file. a.rs2 is not open, so if collecting the
+/// pending answer read it, the range would come back converted; instead the
+/// range survives untouched, and only `resolve` — after the lock — discovers
+/// there is nothing to convert against and falls back to byte columns.
+#[test]
+fn collecting_locations_reads_no_file() {
+    let fixture = Fixture::build();
+    let world = fixture.scanned("scripts/b.rs2");
+    let unopened = fixture.path("scripts/c.rs2");
+    // Byte 21 of `mes("héllü"); ~a_proc(1);` — two UTF-16 units below.
+    let byte_col = C_RS2
+        .lines()
+        .nth(2)
+        .expect("line 2")
+        .find("a_proc")
+        .expect("the reference") as u32;
+
+    let references = refs(&[(unopened.clone(), &[(2, byte_col, byte_col + 5)])]);
+    let pending = PendingLocations::all(&world, &references);
+    assert_eq!(pending.len(), 1);
+
+    std::fs::remove_file(&unopened).expect("remove the unopened file");
+    let locations = pending.resolve();
+    assert_eq!(
+        locations[0].range.start.character, byte_col,
+        "with the file gone there is nothing to convert against, so the byte \
+         column goes out as it is — which also shows it had not been read \
+         while the lock was held"
+    );
+
+    // Read back, the same range converts — the read happens in `resolve`.
+    fixture.write("scripts/c.rs2", C_RS2);
+    let locations = PendingLocations::all(&world, &references).resolve();
+    assert_eq!(locations[0].range.start.character, byte_col - 2);
+    assert_eq!(locations[0].range.end.character, byte_col + 4);
+}
+
+/// An open buffer is read under the lock, and it is the *buffer* that wins:
+/// unsaved edits move the columns, and a disk read after the fact would use
+/// the stale text.
+#[test]
+fn an_open_buffer_supplies_its_own_lines() {
+    let fixture = Fixture::build();
+    let mut world = fixture.scanned("scripts/b.rs2");
+    let path = fixture.path("scripts/b.rs2");
+    let references = refs(&[(path.clone(), &[(1, 22, 27)])]);
+
+    // On disk and in the buffer: `mes("héllü"); return(~a_proc($n));`.
+    let locations = PendingLocations::all(&world, &references).resolve();
+    assert_eq!(locations[0].range.start.character, 20);
+
+    // An unsaved edit that removes the two-byte characters: the answer must
+    // follow the buffer, not the file.
+    world.docs.change(
+        &fixture.url("scripts/b.rs2"),
+        "[proc,b_proc](int $n)(int)\nmes(\"hello\"); return(~a_proc($n));\n".to_string(),
+        2,
+    );
+    let locations = PendingLocations::all(&world, &references).resolve();
+    assert_eq!(locations[0].range.start.character, 22);
 }
 
 /// The Task 5 carry-note, checked rather than assumed: `packMatcher` rewrites
@@ -619,7 +734,7 @@ fn a_pack_value_with_a_separator_answers_across_its_whole_length() {
     )
     .is_none());
 
-    let location = definition(
+    let location = definition_at(
         &world,
         &uri,
         Position {

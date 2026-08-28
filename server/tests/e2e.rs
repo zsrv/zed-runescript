@@ -228,9 +228,12 @@ const B_RS2: &str = "\
 [proc,b_proc](int $n)(int)
 mes(\"héllü\"); return(~a_proc($n));
 ";
+/// Still unopened when references are asked for, so its location is the one
+/// the server has to read from disk — after the world lock has been dropped.
 const C_RS2: &str = "\
 [proc,spawn_goblin]()
 npc_add(goblin, 0_50_50_0_0, 100);
+mes(\"héllü\"); ~a_proc(1);
 ";
 const GOBLIN_NPC: &str = "\
 [goblin]
@@ -354,7 +357,7 @@ fn hover_definition_and_references_over_the_wire() {
     let found = references
         .as_array()
         .unwrap_or_else(|| panic!("references must be a list: {references}"));
-    assert_eq!(found.len(), 2, "{references}");
+    assert_eq!(found.len(), 3, "{references}");
     assert_eq!(
         found[0].get("uri").and_then(|u| u.as_str()),
         Some(fixture.uri("scripts/a.rs2").as_str())
@@ -363,11 +366,21 @@ fn hover_definition_and_references_over_the_wire() {
         found[1].get("uri").and_then(|u| u.as_str()),
         Some(fixture.uri("scripts/b.rs2").as_str())
     );
-    // The b.rs2 reference is reported in UTF-16 columns, two below its byte
-    // column — the two-byte `é` and `ü` before it.
+    assert_eq!(
+        found[2].get("uri").and_then(|u| u.as_str()),
+        Some(fixture.uri("scripts/c.rs2").as_str())
+    );
+    // Both are reported in UTF-16 columns, two below their byte columns — the
+    // two-byte `é` and `ü` before them. b.rs2 is open, so its lines came from
+    // the buffer under the lock; c.rs2 is not, so the server read it *after*
+    // dropping the lock and converted it there.
     assert_eq!(
         found[1].pointer("/range/start"),
         Some(&position_of(B_RS2, 1, "a_proc"))
+    );
+    assert_eq!(
+        found[2].pointer("/range/start"),
+        Some(&position_of(C_RS2, 2, "a_proc"))
     );
 
     // A config reference's code block is filtered by the match type's

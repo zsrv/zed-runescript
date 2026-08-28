@@ -341,9 +341,12 @@ impl LanguageServer for Backend {
         let position = params.text_document_position_params;
         let uri = position.text_document.uri;
         let at = position.position;
+        // `resolve_one` runs *after* `read_world` has dropped the guard: it
+        // may have to read the declaring file to convert its columns.
         Ok(self
             .read_world(move |world| features::definition::definition(world, &uri, at))
             .await
+            .and_then(features::PendingLocations::resolve_one)
             .map(GotoDefinitionResponse::Scalar))
     }
 
@@ -351,12 +354,14 @@ impl LanguageServer for Backend {
         let uri = params.text_document_position.text_document.uri;
         let at = params.text_document_position.position;
         let include_declaration = params.context.include_declaration;
-        Ok(Some(
-            self.read_world(move |world| {
+        // Likewise: the guard is gone before any of the referencing files that
+        // are not open is read.
+        let pending = self
+            .read_world(move |world| {
                 features::references::references(world, &uri, at, include_declaration)
             })
-            .await,
-        ))
+            .await;
+        Ok(Some(pending.resolve()))
     }
 
     async fn did_open(&self, params: DidOpenTextDocumentParams) {
@@ -704,10 +709,9 @@ mod tests {
             "scripts/a.rs2",
             "[proc,a_proc](int $count)(int)\nreturn($count);\n",
         );
-        let b = write(
-            "scripts/b.rs2",
-            "[proc,b_proc](int $n)(int)\nreturn(~a_proc($n));\n",
-        );
+        let b_text = "[proc,b_proc](int $n)(int)\nreturn(~a_proc($n));\n";
+        let b = write("scripts/b.rs2", b_text);
+        let b_uri = Url::from_file_path(&b).expect("absolute");
 
         let (service, _socket) = tower_lsp::LspService::new(Backend::new);
         let backend = service.inner();
@@ -716,6 +720,8 @@ mod tests {
             world.roots = vec![dir.path().to_path_buf()];
             let roots = world.roots.clone();
             scan::full_scan_roots(&roots, &mut world);
+            // What `did_open` does: the buffer, then the active document.
+            world.docs.open(b_uri.clone(), b_text.to_string(), 1);
             scan::open_document(&b, &mut world);
         }
 
@@ -732,9 +738,7 @@ mod tests {
         let hover = backend
             .hover(HoverParams {
                 text_document_position_params: TextDocumentPositionParams {
-                    text_document: TextDocumentIdentifier {
-                        uri: Url::from_file_path(&b).expect("absolute"),
-                    },
+                    text_document: TextDocumentIdentifier { uri: b_uri },
                     position: Position {
                         line: 1,
                         character: 9,
