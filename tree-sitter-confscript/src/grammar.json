@@ -14,6 +14,10 @@
           {
             "type": "SYMBOL",
             "name": "property"
+          },
+          {
+            "type": "SYMBOL",
+            "name": "_eol"
           }
         ]
       }
@@ -55,12 +59,20 @@
           "value": "="
         },
         {
-          "type": "FIELD",
-          "name": "value",
-          "content": {
-            "type": "SYMBOL",
-            "name": "values"
-          }
+          "type": "CHOICE",
+          "members": [
+            {
+              "type": "FIELD",
+              "name": "value",
+              "content": {
+                "type": "SYMBOL",
+                "name": "values"
+              }
+            },
+            {
+              "type": "BLANK"
+            }
+          ]
         }
       ]
     },
@@ -81,8 +93,16 @@
                 "value": ","
               },
               {
-                "type": "SYMBOL",
-                "name": "value"
+                "type": "CHOICE",
+                "members": [
+                  {
+                    "type": "SYMBOL",
+                    "name": "value"
+                  },
+                  {
+                    "type": "BLANK"
+                  }
+                ]
               }
             ]
           }
@@ -93,12 +113,12 @@
       "type": "TOKEN",
       "content": {
         "type": "PATTERN",
-        "value": "([^,\\n\\/=]|\\/[^\\/\\n=])+"
+        "value": "([^,\\n\\/]|\\/[^\\/\\n])+"
       }
     },
     "identifier": {
       "type": "PATTERN",
-      "value": "\\^?[A-Za-z0-9_+.:]+"
+      "value": "\\^?[A-Za-z0-9_+.:-]+"
     },
     "comment": {
       "type": "TOKEN",
@@ -137,12 +157,16 @@
           }
         ]
       }
+    },
+    "_eol": {
+      "type": "PATTERN",
+      "value": "\\r?\\n"
     }
   },
   "extras": [
     {
       "type": "PATTERN",
-      "value": "[ \\t\\r\\n]"
+      "value": "[ \\t\\r]"
     },
     {
       "type": "SYMBOL",

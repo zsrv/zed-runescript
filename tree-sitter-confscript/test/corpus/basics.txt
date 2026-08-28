@@ -66,3 +66,93 @@ constants and comments
     (identifier)
     (values
       (value))))
+
+================
+empty value
+================
+
+^string_empty =
+
+----
+
+(source_file
+  (property
+    (identifier)))
+
+================
+trailing empty value then comment then property
+================
+
+data=unlock,-1,
+// a comment
+data=unlock,-1,Curry
+
+----
+
+(source_file
+  (property
+    (identifier)
+    (values
+      (value)
+      (value)))
+  (comment)
+  (property
+    (identifier)
+    (values
+      (value)
+      (value)
+      (value))))
+
+================
+digit-leading key
+================
+
+2dzoom=2000
+
+----
+
+(source_file
+  (property
+    (identifier)
+    (values
+      (value))))
+
+================
+constant reference value
+================
+
+named=^max_int
+
+----
+
+(source_file
+  (property
+    (identifier)
+    (values
+      (value))))
+
+================
+hyphenated section name
+================
+
+[music_Jolly-R]
+
+----
+
+(source_file
+  (section
+    (identifier)))
+
+================
+equals sign inside value
+================
+
+text=Green=Unlocked
+
+----
+
+(source_file
+  (property
+    (identifier)
+    (values
+      (value))))
