@@ -497,6 +497,32 @@ fn workspace_roots(params: &InitializeParams) -> Vec<PathBuf> {
     roots
 }
 
+/// Apply a `workspace/didChangeWorkspaceFolders` event to the root list.
+///
+/// Removals first, then additions, and an addition that is already a root is
+/// not duplicated: a client is entitled to describe a folder being *moved* as
+/// one removal plus one addition, and the two may name the same path.
+///
+/// Returns whether the list actually changed, so a no-op event costs no rescan.
+fn apply_folder_change(roots: &mut Vec<PathBuf>, event: &WorkspaceFoldersChangeEvent) -> bool {
+    let before = roots.clone();
+    let removed: Vec<PathBuf> = event
+        .removed
+        .iter()
+        .filter_map(|folder| folder.uri.to_file_path().ok())
+        .collect();
+    roots.retain(|root| !removed.contains(root));
+    for folder in &event.added {
+        let Ok(path) = folder.uri.to_file_path() else {
+            continue;
+        };
+        if !roots.contains(&path) {
+            roots.push(path);
+        }
+    }
+    *roots != before
+}
+
 /// Whether the client will accept `workspace/semanticTokens/refresh` —
 /// `workspace.semanticTokens.refreshSupport` (LSP 3.17 §Semantic Tokens).
 ///
@@ -585,6 +611,100 @@ impl LanguageServer for Backend {
 
     async fn shutdown(&self) -> Result<()> {
         Ok(())
+    }
+
+    /// `workspace/didChangeWorkspaceFolders` — the other half of the
+    /// `workspaceFolders.changeNotifications` capability this server
+    /// advertises.
+    ///
+    /// Zed gates the notification on exactly that capability and sends it
+    /// whenever a folder is added to or removed from the project
+    /// (`crates/lsp/src/lsp.rs:1637-1663`). [`World::roots`] was otherwise
+    /// written once, in `initialize`, so an added folder was never scanned,
+    /// never watched and never diagnosed — silently, since nothing about the
+    /// server looked broken.
+    ///
+    /// **Semantics: a full rescan of the new root set, in either direction.**
+    /// Folding an added root into the existing index is not merely harder, it
+    /// is wrong. A root's files contribute word exceptions — from the
+    /// project-file names (`projectFilesCache.ts:20-22`) and from every
+    /// `[header]` line — and a word exception changes how *every* file in the
+    /// workspace tokenizes; the declarations pass then has to run over all of
+    /// them before the reference pass can resolve anything. So an added folder
+    /// can change the matching of files in the folders that were already
+    /// there, and only a scan of everything gets that right.
+    ///
+    /// A removal is the same argument backwards, and it gets the retraction
+    /// for free: [`scan::full_scan_roots`] opens with `clearAll`, which marks
+    /// every published file dirty, so the removed root's diagnostics go out as
+    /// empty lists on the publish below. Its identifiers are gone with the
+    /// caches, and [`World::in_workspace`] now refuses its files, which is the
+    /// gate every feature opens with.
+    ///
+    /// The watched-file registration is replaced rather than added to: the
+    /// `.git/HEAD` watch is one absolute path per root (see
+    /// [`watched_files_registration`]), so the whole set changes with the
+    /// roots. Unregister-then-register under the same id, detached, per the
+    /// invariant in `main.rs`.
+    async fn did_change_workspace_folders(&self, params: DidChangeWorkspaceFoldersParams) {
+        let roots = {
+            let mut world = self.world.write().await;
+            if !apply_folder_change(&mut world.roots, &params.event) {
+                return;
+            }
+            world.roots.clone()
+        };
+
+        let client = self.client.clone();
+        let watched = roots.clone();
+        tokio::spawn(async move {
+            let unregistered = client
+                .unregister_capability(vec![Unregistration {
+                    id: WATCHED_FILES_REGISTRATION.to_string(),
+                    method: "workspace/didChangeWatchedFiles".to_string(),
+                }])
+                .await;
+            // A client that never accepted the first registration has nothing
+            // to unregister; that is not a reason to skip the new one.
+            if let Err(error) = unregistered {
+                client
+                    .log_message(
+                        MessageType::LOG,
+                        format!("client would not drop the old file watchers ({error})"),
+                    )
+                    .await;
+            }
+            if let Err(error) = client
+                .register_capability(vec![watched_files_registration(&watched)])
+                .await
+            {
+                client
+                    .log_message(
+                        MessageType::WARNING,
+                        format!(
+                            "client refused the file watchers for the new workspace \
+                             folders ({error}); external edits will not be picked up"
+                        ),
+                    )
+                    .await;
+            }
+        });
+
+        let stats = self.scan_workspace().await;
+        self.publish_diagnostics().await;
+        self.client
+            .log_message(
+                MessageType::INFO,
+                format!(
+                    "workspace folders changed; rescanned {} folders: {} files, {} identifiers",
+                    roots.len(),
+                    stats.files,
+                    stats.identifiers
+                ),
+            )
+            .await;
+        // Every open buffer's tokens were computed against the old root set.
+        self.refresh_semantic_tokens();
     }
 
     async fn hover(&self, params: HoverParams) -> Result<Option<Hover>> {
@@ -1224,33 +1344,87 @@ fn kind_of(uri: &Url, language_id: &str) -> Option<FileKind> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::MatchTypeId;
 
+    /// **The exact set, field by field.**
+    ///
+    /// The `let ServerCapabilities { .. }` below has no rest pattern, so this
+    /// does not compile unless every field of the struct is named — which is
+    /// what makes it exhaustive rather than merely long. Every one is then
+    /// asserted to be either the value this server advertises or `None`.
+    ///
+    /// That shape is the point. Capability growth is over (Task 12 added the
+    /// last of them), and the failure this catches is not a *missing*
+    /// capability but an unbacked one: `workspace.workspaceFolders.
+    /// changeNotifications` was advertised with no `didChangeWorkspaceFolders`
+    /// handler behind it, and an added folder was silently never indexed. A
+    /// test that only checked the capabilities it remembered to check could
+    /// not have seen that.
+    ///
+    /// Nothing is ever advertised as `false` or `Some(false)`: Zed reads those
+    /// as unsupported, so an unsupported capability is omitted (Z§B).
     #[test]
-    fn advertises_exactly_the_capabilities_implemented_so_far() {
-        let caps = server_capabilities();
+    fn advertises_exactly_the_capabilities_and_nothing_else() {
+        let ServerCapabilities {
+            position_encoding,
+            text_document_sync,
+            selection_range_provider,
+            hover_provider,
+            completion_provider,
+            signature_help_provider,
+            definition_provider,
+            type_definition_provider,
+            implementation_provider,
+            references_provider,
+            document_highlight_provider,
+            document_symbol_provider,
+            workspace_symbol_provider,
+            code_action_provider,
+            code_lens_provider,
+            document_formatting_provider,
+            document_range_formatting_provider,
+            document_on_type_formatting_provider,
+            rename_provider,
+            document_link_provider,
+            color_provider,
+            folding_range_provider,
+            declaration_provider,
+            execute_command_provider,
+            workspace,
+            call_hierarchy_provider,
+            semantic_tokens_provider,
+            moniker_provider,
+            linked_editing_range_provider,
+            inline_value_provider,
+            inlay_hint_provider,
+            diagnostic_provider,
+            experimental,
+        } = server_capabilities();
+
+        // --- served ---------------------------------------------------------
 
         assert!(matches!(
-            caps.text_document_sync,
+            text_document_sync,
             Some(TextDocumentSyncCapability::Kind(TextDocumentSyncKind::FULL))
         ));
         assert!(matches!(
-            caps.hover_provider,
+            hover_provider,
             Some(HoverProviderCapability::Simple(true))
         ));
-        assert!(matches!(caps.definition_provider, Some(OneOf::Left(true))));
-        assert!(matches!(caps.references_provider, Some(OneOf::Left(true))));
-        assert!(matches!(caps.inlay_hint_provider, Some(OneOf::Left(true))));
+        assert!(matches!(definition_provider, Some(OneOf::Left(true))));
+        assert!(matches!(references_provider, Some(OneOf::Left(true))));
+        assert!(matches!(inlay_hint_provider, Some(OneOf::Left(true))));
         assert!(matches!(
-            caps.color_provider,
+            color_provider,
             Some(ColorProviderCapability::Simple(true))
         ));
 
-        match caps.rename_provider {
+        match rename_provider {
             Some(OneOf::Right(ref opts)) => assert_eq!(opts.prepare_provider, Some(true)),
             other => panic!("rename must advertise options with prepare_provider: {other:?}"),
         }
 
-        let completion = caps.completion_provider.expect("completion advertised");
+        let completion = completion_provider.expect("completion advertised");
         assert_eq!(
             completion.trigger_characters.as_deref(),
             Some(
@@ -1261,8 +1435,9 @@ mod tests {
                     .as_slice()
             )
         );
+        assert_eq!(completion.resolve_provider, Some(false));
 
-        let signature = caps.signature_help_provider.expect("signature advertised");
+        let signature = signature_help_provider.expect("signature advertised");
         assert_eq!(
             signature.trigger_characters,
             Some(vec![
@@ -1274,32 +1449,23 @@ mod tests {
         );
         assert_eq!(signature.retrigger_characters, Some(vec![",".to_string()]));
 
-        // **Task 11, per the controller's capability-growth ruling.** This
-        // assertion existed to stop a capability being advertised before
-        // anything could serve it; the map code lens and its command are now
-        // served, so the two are flipped to an *exact* set — a lens the client
-        // can invoke needs `executeCommandProvider` to name the command, since
-        // Zed will only execute commands the server advertises (Z§B).
-        let lens = caps.code_lens_provider.expect("code lens advertised");
+        // A lens the client can invoke needs `executeCommandProvider` to name
+        // the command, since Zed will only execute commands the server
+        // advertises (Z§B).
+        let lens = code_lens_provider.expect("code lens advertised");
         assert_eq!(
             lens.resolve_provider, None,
             "no resolve step: every lens is complete when it is sent, and Zed \
              reads `Some(false)` as unsupported"
         );
-        let commands = caps
-            .execute_command_provider
-            .expect("executeCommand advertised");
+        let commands = execute_command_provider.expect("executeCommand advertised");
         assert_eq!(
             commands.commands,
             vec![features::code_lens::JUMP_TO_MAP_SECTION.to_string()],
             "exactly the commands this server can execute, and no others"
         );
 
-        // **Task 12, the final step of the same capability-growth ruling.**
-        // Semantic tokens were the last capability held back; with the legend
-        // and both handlers in place, the set this server advertises is now
-        // complete, so this asserts the provider rather than its absence.
-        let tokens = match caps.semantic_tokens_provider {
+        let tokens = match semantic_tokens_provider {
             Some(SemanticTokensServerCapabilities::SemanticTokensOptions(ref options)) => options,
             other => panic!("semantic tokens must advertise static options: {other:?}"),
         };
@@ -1319,27 +1485,62 @@ mod tests {
             "no range provider: the reference has no range-restricted variant"
         );
 
-        // Nothing is held back any more. Every capability named here is
-        // served by a handler in this file.
-        assert!(
-            caps.document_highlight_provider.is_none(),
-            "a capability with no provider must stay unadvertised"
+        // The workspace half, exhaustively too — this is the field whose
+        // unbacked `changeNotifications` this test exists to pin.
+        let WorkspaceServerCapabilities {
+            workspace_folders,
+            file_operations,
+        } = workspace.expect("workspace capabilities advertised");
+        let folders = workspace_folders.expect("workspaceFolders advertised");
+        assert_eq!(folders.supported, Some(true));
+        assert_eq!(
+            folders.change_notifications,
+            Some(OneOf::Left(true)),
+            "asked for, and answered by `did_change_workspace_folders`"
         );
-        assert!(caps.document_symbol_provider.is_none());
-        assert!(caps.workspace_symbol_provider.is_none());
-        assert!(caps.code_action_provider.is_none());
-        assert!(caps.document_formatting_provider.is_none());
-        assert!(caps.declaration_provider.is_none());
-        assert!(caps.implementation_provider.is_none());
-        assert!(caps.type_definition_provider.is_none());
-        assert!(caps.folding_range_provider.is_none());
-        assert!(caps.selection_range_provider.is_none());
-        assert!(caps.linked_editing_range_provider.is_none());
-        assert!(caps.call_hierarchy_provider.is_none());
-        assert!(caps.moniker_provider.is_none());
-        assert!(caps.document_link_provider.is_none());
-        assert!(caps.document_on_type_formatting_provider.is_none());
-        assert!(caps.document_range_formatting_provider.is_none());
+        let WorkspaceFileOperationsServerCapabilities {
+            did_create,
+            will_create,
+            did_rename,
+            will_rename,
+            did_delete,
+            will_delete,
+        } = file_operations.expect("fileOperations advertised");
+        assert!(will_rename.is_some(), "the one file operation served");
+        assert!(did_create.is_none());
+        assert!(will_create.is_none());
+        assert!(did_rename.is_none());
+        assert!(did_delete.is_none());
+        assert!(will_delete.is_none());
+
+        // --- not served, and therefore absent --------------------------------
+
+        assert!(
+            position_encoding.is_none(),
+            "UTF-16 is the default and the only encoding this server speaks"
+        );
+        assert!(selection_range_provider.is_none());
+        assert!(type_definition_provider.is_none());
+        assert!(implementation_provider.is_none());
+        assert!(document_highlight_provider.is_none());
+        assert!(document_symbol_provider.is_none());
+        assert!(workspace_symbol_provider.is_none());
+        assert!(code_action_provider.is_none());
+        assert!(document_formatting_provider.is_none());
+        assert!(document_range_formatting_provider.is_none());
+        assert!(document_on_type_formatting_provider.is_none());
+        assert!(document_link_provider.is_none());
+        assert!(folding_range_provider.is_none());
+        assert!(declaration_provider.is_none());
+        assert!(call_hierarchy_provider.is_none());
+        assert!(moniker_provider.is_none());
+        assert!(linked_editing_range_provider.is_none());
+        assert!(inline_value_provider.is_none());
+        assert!(
+            diagnostic_provider.is_none(),
+            "diagnostics are pushed, not pulled"
+        );
+        assert!(experimental.is_none());
     }
 
     #[test]
@@ -1806,6 +2007,224 @@ mod tests {
             model.entries().map(|entry| entry.id).collect::<Vec<_>>(),
             vec![4]
         );
+    }
+
+    /// The root bookkeeping [`did_change_workspace_folders`] does before it
+    /// rescans: removals first, additions deduplicated, and a no-op event
+    /// recognised as one so it costs nothing.
+    #[test]
+    fn folder_changes_are_applied_to_the_root_list() {
+        let folder = |path: &str| WorkspaceFolder {
+            uri: Url::from_file_path(path).expect("absolute"),
+            name: path.to_string(),
+        };
+
+        let mut roots = vec![PathBuf::from("/w/a")];
+        assert!(apply_folder_change(
+            &mut roots,
+            &WorkspaceFoldersChangeEvent {
+                added: vec![folder("/w/b")],
+                removed: Vec::new(),
+            }
+        ));
+        assert_eq!(roots, vec![PathBuf::from("/w/a"), PathBuf::from("/w/b")]);
+
+        // Already a root: not added twice, and nothing changed.
+        assert!(!apply_folder_change(
+            &mut roots,
+            &WorkspaceFoldersChangeEvent {
+                added: vec![folder("/w/b")],
+                removed: Vec::new(),
+            }
+        ));
+        assert_eq!(roots, vec![PathBuf::from("/w/a"), PathBuf::from("/w/b")]);
+
+        // A move: the same path removed and re-added stays exactly once.
+        assert!(!apply_folder_change(
+            &mut roots,
+            &WorkspaceFoldersChangeEvent {
+                added: vec![folder("/w/b")],
+                removed: vec![folder("/w/b")],
+            }
+        ));
+        assert_eq!(roots, vec![PathBuf::from("/w/a"), PathBuf::from("/w/b")]);
+
+        assert!(apply_folder_change(
+            &mut roots,
+            &WorkspaceFoldersChangeEvent {
+                added: Vec::new(),
+                removed: vec![folder("/w/a")],
+            }
+        ));
+        assert_eq!(roots, vec![PathBuf::from("/w/b")]);
+
+        assert!(!apply_folder_change(
+            &mut roots,
+            &WorkspaceFoldersChangeEvent::default()
+        ));
+    }
+
+    /// Adding a workspace folder indexes it; removing it un-indexes it.
+    ///
+    /// This is the whole of finding 1: the capability was advertised, Zed
+    /// sends the notification because of it, and there was no handler — so the
+    /// added folder's declarations never entered the caches and its files
+    /// never passed [`World::features_enabled`]. Both halves are asserted
+    /// here, and the removal half also asserts that the *first* folder's index
+    /// survives, which a naive per-root scan would have destroyed.
+    #[tokio::test]
+    async fn adding_and_removing_a_workspace_folder_reindexes() {
+        let make = |prefix: &str| {
+            tempfile::Builder::new()
+                .prefix(prefix)
+                .tempdir()
+                .expect("tempdir")
+        };
+        let write = |dir: &Path, rel: &str, text: &str| {
+            let path = dir.join(rel);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            std::fs::write(&path, text).expect("write");
+            path
+        };
+
+        // The first folder is a complete project on its own.
+        let first = make("runescript-folder-a-");
+        write(first.path(), "engine.rs2", "[command,mes](string $text)\n");
+        write(first.path(), "script.pack", "0=mes\n");
+        write(
+            first.path(),
+            "scripts/a.rs2",
+            "[proc,a_proc](int $n)(int)\nreturn($n);\n",
+        );
+
+        // The second is added later, and carries its own declaration.
+        let second = make("runescript-folder-b-");
+        let b = write(
+            second.path(),
+            "scripts/b.rs2",
+            "[proc,b_proc](int $n)(int)\nreturn(~a_proc($n));\n",
+        );
+
+        let (service, socket) = tower_lsp::LspService::new(Backend::new);
+        // The handler logs and publishes, and tower-lsp's client channel holds
+        // one message with nothing draining it here. Dropping the socket makes
+        // those sends fail fast (tower-lsp swallows the error) instead of
+        // blocking the handler forever; what goes out on the wire is the e2e
+        // test's job.
+        drop(socket);
+        let backend = service.inner();
+        {
+            let mut world = backend.world.write().await;
+            world.roots = vec![first.path().to_path_buf()];
+            features::diagnostics::Diagnostics::install(&mut world);
+            let roots = world.roots.clone();
+            scan::full_scan_roots(&roots, &mut world);
+        }
+        {
+            let world = backend.world.read().await;
+            assert!(
+                world
+                    .caches
+                    .identifiers
+                    .get("a_proc", MatchTypeId::Proc)
+                    .is_some(),
+                "the initial folder is indexed"
+            );
+            assert!(
+                world
+                    .caches
+                    .identifiers
+                    .get("b_proc", MatchTypeId::Proc)
+                    .is_none(),
+                "the folder that has not been added yet is not"
+            );
+            assert!(
+                !world.features_enabled(&b),
+                "and its files are outside every workspace folder, so gated off"
+            );
+        }
+
+        let folder = |dir: &Path| WorkspaceFolder {
+            uri: Url::from_file_path(dir).expect("absolute"),
+            name: dir.display().to_string(),
+        };
+        backend
+            .did_change_workspace_folders(DidChangeWorkspaceFoldersParams {
+                event: WorkspaceFoldersChangeEvent {
+                    added: vec![folder(second.path())],
+                    removed: Vec::new(),
+                },
+            })
+            .await;
+        {
+            let world = backend.world.read().await;
+            assert_eq!(world.roots.len(), 2, "the added folder is a root");
+            assert!(
+                world
+                    .caches
+                    .identifiers
+                    .get("b_proc", MatchTypeId::Proc)
+                    .is_some(),
+                "the added folder's declarations are indexed"
+            );
+            assert!(
+                world
+                    .caches
+                    .identifiers
+                    .get("a_proc", MatchTypeId::Proc)
+                    .is_some(),
+                "and the folder that was already there is still indexed"
+            );
+            assert!(
+                world.features_enabled(&b),
+                "the added folder's files now pass the workspace gate"
+            );
+            // The cross-folder reference resolved, which is the thing a
+            // per-root scan could not have produced.
+            let a_proc = world
+                .caches
+                .identifiers
+                .get("a_proc", MatchTypeId::Proc)
+                .expect("a_proc");
+            assert!(
+                a_proc.references.contains_key(&b),
+                "the added folder's reference reached the first folder's proc: {:?}",
+                a_proc.references
+            );
+        }
+
+        backend
+            .did_change_workspace_folders(DidChangeWorkspaceFoldersParams {
+                event: WorkspaceFoldersChangeEvent {
+                    added: Vec::new(),
+                    removed: vec![folder(second.path())],
+                },
+            })
+            .await;
+        {
+            let world = backend.world.read().await;
+            assert_eq!(world.roots, vec![first.path().to_path_buf()]);
+            assert!(
+                world
+                    .caches
+                    .identifiers
+                    .get("b_proc", MatchTypeId::Proc)
+                    .is_none(),
+                "the removed folder's declarations are gone"
+            );
+            assert!(
+                !world.features_enabled(&b),
+                "and its files are gated off again"
+            );
+            assert!(
+                world
+                    .caches
+                    .identifiers
+                    .get("a_proc", MatchTypeId::Proc)
+                    .is_some(),
+                "the remaining folder survives the removal"
+            );
+        }
     }
 
     #[test]

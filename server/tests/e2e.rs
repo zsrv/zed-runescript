@@ -1449,3 +1449,114 @@ fn a_watched_file_change_refreshes_semantic_tokens() {
     assert!(!stderr.contains("panicked"), "server panicked:\n{stderr}");
     client.shutdown();
 }
+
+/// `workspace/didChangeWorkspaceFolders` end to end.
+///
+/// Zed sends this whenever a folder is added to or removed from the project,
+/// gated on the `workspaceFolders.changeNotifications` capability this server
+/// advertises. Without a handler the added folder was silently invisible: no
+/// scan, no watchers, no diagnostics, and every feature in it gated off
+/// because it was outside every workspace root.
+#[test]
+fn adding_a_workspace_folder_indexes_it() {
+    let first = Fixture::builder()
+        .file("engine.rs2", "[command,mes](string $text)\n")
+        .file("script.pack", "0=mes\n")
+        .file("scripts/a.rs2", "[proc,a_proc](int $n)(int)\nreturn($n);\n")
+        .build();
+    let second = Fixture::builder()
+        .file(
+            "scripts/b.rs2",
+            "[proc,b_proc](int $n)(int)\nreturn(~a_proc($n));\n",
+        )
+        .build();
+
+    let mut client = Client::spawn();
+    client.initialize(first.root());
+    await_scan(&mut client);
+    // Consume the startup registration, so the one asserted below is the
+    // replacement the folder change sends.
+    client
+        .wait_for(Duration::from_secs(2), |msg| {
+            msg.get("method").and_then(|m| m.as_str()) == Some("client/registerCapability")
+        })
+        .expect("the startup watcher registration");
+
+    let b_text = "[proc,b_proc](int $n)(int)\nreturn(~a_proc($n));\n";
+    let b_uri = client.open(&second.path("scripts/b.rs2"), b_text, "runescript");
+
+    // Outside every workspace folder, so the gate refuses it.
+    let position = position_of(b_text, 1, "a_proc");
+    let before = client.request(
+        "textDocument/definition",
+        text_position(&b_uri, position.clone()),
+    );
+    assert!(
+        before.is_null(),
+        "a file outside every workspace folder gets nothing: {before}"
+    );
+
+    client.notify(
+        "workspace/didChangeWorkspaceFolders",
+        serde_json::json!({
+            "event": {
+                "added": [{
+                    "uri": harness::path_to_uri(second.root()),
+                    "name": "second",
+                }],
+                "removed": [],
+            }
+        }),
+    );
+
+    let log = client
+        .wait_for(Duration::from_secs(10), |msg| {
+            msg.pointer("/params/message")
+                .and_then(|m| m.as_str())
+                .is_some_and(|m| m.starts_with("workspace folders changed"))
+        })
+        .expect("the added folder must be rescanned");
+    let message = log
+        .pointer("/params/message")
+        .and_then(|m| m.as_str())
+        .unwrap_or_default();
+    assert!(
+        message.contains("2 folders") && message.contains("4 files"),
+        "both folders must be scanned in one pass: {message}"
+    );
+
+    // The watchers are re-registered so the new folder's `.git/HEAD` is
+    // watched too.
+    let registration = client
+        .wait_for(Duration::from_secs(2), |msg| {
+            msg.get("method").and_then(|m| m.as_str()) == Some("client/registerCapability")
+        })
+        .expect("the watchers must be re-registered for the new root set");
+    let patterns: Vec<String> = registration
+        .pointer("/params/registrations/0/registerOptions/watchers")
+        .and_then(|w| w.as_array())
+        .map(|watchers| {
+            watchers
+                .iter()
+                .filter_map(|w| w.get("globPattern").and_then(|g| g.as_str()))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    for root in [first.root(), second.root()] {
+        let head = format!("{}/.git/HEAD", root.display());
+        assert!(patterns.contains(&head), "expected {head} in {patterns:?}");
+    }
+
+    // The gate is open now, and the cross-folder reference resolves.
+    let after = client.request("textDocument/definition", text_position(&b_uri, position));
+    assert_eq!(
+        after.get("uri").and_then(|u| u.as_str()),
+        Some(first.uri("scripts/a.rs2").as_str()),
+        "the added folder's reference must reach the first folder's proc: {after}"
+    );
+
+    let stderr = client.stderr();
+    assert!(!stderr.contains("panicked"), "server panicked:\n{stderr}");
+    client.shutdown();
+}
