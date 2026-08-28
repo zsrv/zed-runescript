@@ -196,6 +196,21 @@ pub struct World {
     pub project_files: ProjectFiles,
     pub exceptions: ExceptionTrie,
     pub settings: Settings,
+    /// The document the user is looking at — `window.activeTextEditor`
+    /// (`fileUtils.ts:22-26`), which is what `rebuildFile` compares against
+    /// when it decides whether to preserve the active-file cache
+    /// (`manager.ts:121-123`).
+    ///
+    /// It has to be tracked explicitly. Asking the active-file *cache* which
+    /// file it currently holds instead would be self-fulfilling: the first
+    /// document opened after a scan would answer "me" forever, and every later
+    /// document's rebuild would snapshot-and-restore that first file, so the
+    /// cache would never come to hold the document the user is actually in.
+    ///
+    /// LSP has no "active editor" notification, so `didOpen` and `didChange`
+    /// stand in for `onDidChangeActiveTextEditor` (`eventHandlers.ts:120-160`):
+    /// the document the client last opened or typed in is the active one.
+    pub active_document: Option<PathBuf>,
     /// Whether a full scan has completed at least once.
     pub scanned: bool,
     /// The diagnostics hook Task 8 installs.
@@ -211,6 +226,7 @@ impl Default for World {
             project_files: ProjectFiles::new(),
             exceptions: Trie::new(),
             settings: Settings::default(),
+            active_document: None,
             scanned: false,
             observer: None,
         }
@@ -357,11 +373,17 @@ pub fn full_scan_roots(roots: &[PathBuf], world: &mut World) -> ScanStats {
         }
     }
 
-    // The reference finishes with `rebuildActiveFile` (`:56`), which re-points
-    // the active-file cache at the editor's file. A server has no editor, so
-    // the scan leaves no stale active-file cache behind instead; `did_open`
-    // and the debounced rebuild fill it.
-    world.caches.active.clear();
+    // `rebuildActiveFile` — `:56`, `manager.ts:144-169`: the scan finishes by
+    // re-pointing the active-file cache at the document the user is in. With
+    // no active document there is nothing to point at, and the cache is left
+    // empty rather than holding whichever file happened to be scanned last —
+    // which also makes the scan's end state deterministic.
+    match world.active_document.clone() {
+        Some(active) => {
+            rebuild_file(&active, world);
+        }
+        None => world.caches.active.clear(),
+    }
     world.scanned = true;
 
     ScanStats {
@@ -382,14 +404,18 @@ pub fn rebuild_file(path: &Path, world: &mut World) -> Option<FileUpdate> {
     let observer = world.observer.clone();
     let lines = split_lines(&text);
 
-    // `:121-123` — rebuilding a file that is *not* the one the active-file
-    // cache holds destroys that cache, because `matchFile` re-initialises it
-    // for whatever file it is matching (`matchingEngine.ts:87`,
+    // `:121-123` — `shouldPreserveActiveCache = activeFile && activeFile !==
+    // uri`: rebuilding a file that is *not* the one the user is in destroys
+    // the active-file cache, because `matchFile` re-initialises it for
+    // whatever file it is matching (`matchingEngine.ts:87`,
     // `matching/mod.rs:253`). Snapshot it and put it back.
+    //
+    // The comparison is against [`World::active_document`] — the editor's
+    // file — and not against the cache's own current file, which would make
+    // whatever happened to be cached first permanently active.
     let preserve = world
-        .caches
-        .active
-        .file()
+        .active_document
+        .as_deref()
         .is_some_and(|active| active != path);
     let snapshot = preserve.then(|| world.caches.active.snapshot());
 
@@ -477,6 +503,50 @@ pub fn delete_file(path: &Path, world: &mut World) -> Option<FileUpdate> {
 pub fn create_file(path: &Path, world: &mut World) -> Option<FileUpdate> {
     world.project_files.add_path(path);
     rebuild_file(path, world)
+}
+
+/// `textDocument/didOpen`, standing in for `onDidChangeActiveTextEditor`
+/// (`eventHandlers.ts:120-160`): the opened document becomes the active one
+/// and is rebuilt from its buffer (`:158-159`).
+///
+/// The caller stores the text in [`World::docs`] first; this makes it active
+/// and indexes it, which — because it *is* the active document — leaves the
+/// active-file cache holding it.
+pub fn open_document(path: &Path, world: &mut World) -> Option<FileUpdate> {
+    world.active_document = Some(path.to_path_buf());
+    rebuild_file(path, world)
+}
+
+/// The active document changed — the user typed in `path`.
+pub fn set_active_document(path: &Path, world: &mut World) {
+    world.active_document = Some(path.to_path_buf());
+}
+
+/// `textDocument/didClose`. The caller drops the buffer from [`World::docs`]
+/// first, so this re-indexes from what is on disk.
+///
+/// **A departure from the reference, which has no close path at all.** VS Code
+/// keeps `activeTextEditor` pointing at whatever editor is now focused;
+/// `onDidChangeActiveTextEditor` then rebuilds *that* file
+/// (`eventHandlers.ts:120-160`). LSP sends no such notification, and guessing
+/// which of the remaining open documents the user moved to would be wrong as
+/// often as right — so a close simply leaves no active document, and the next
+/// `didOpen`/`didChange` names the new one. The active-file cache is dropped
+/// with it rather than left holding a file whose buffer no longer exists; the
+/// `is_for` guard turns any stale read into a miss anyway.
+pub fn close_document(path: &Path, world: &mut World) {
+    if world.active_document.as_deref() == Some(path) {
+        world.active_document = None;
+    }
+    // The buffer is gone, so whatever is on disk is the truth again.
+    if path.exists() {
+        rebuild_file(path, world);
+    } else {
+        delete_file(path, world);
+    }
+    if world.caches.active.is_for(path) {
+        world.caches.active.clear();
+    }
 }
 
 /// Keep the tokenizer's per-line end-states for **open** documents.

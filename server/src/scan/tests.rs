@@ -434,9 +434,9 @@ fn rebuild_preserves_the_active_file_cache_of_another_file() {
     let fixture = Fixture::build();
     let mut world = fixture.scanned();
 
-    // Make a.rs2 the active file, the way `did_open` does.
+    // Open a.rs2: it becomes the active document and the cache holds it.
     let a = fixture.path("scripts/a.rs2");
-    rebuild_file(&a, &mut world);
+    open_document(&a, &mut world);
     assert_eq!(world.caches.active.file(), Some(a.as_path()));
     let expected = world.caches.active.all_matches().len();
 
@@ -452,6 +452,66 @@ fn rebuild_preserves_the_active_file_cache_of_another_file() {
 
     // Rebuilding the active file itself leaves it active, freshly built.
     rebuild_file(&a, &mut world);
+    assert_eq!(world.caches.active.file(), Some(a.as_path()));
+}
+
+/// The regression the reviewer traced: deriving "is this the active file?"
+/// from the active *cache* is self-fulfilling — the first document opened
+/// after a scan would stay active forever, and every document opened after it
+/// would be snapshot-and-restored away, so hover/completion/semantic tokens
+/// would answer for the wrong file (or not at all) from the second document on.
+#[test]
+fn the_second_opened_document_becomes_the_active_one() {
+    let fixture = Fixture::build();
+    let mut world = fixture.scanned();
+    let a = fixture.path("scripts/a.rs2");
+    let b = fixture.path("scripts/b.rs2");
+
+    open_document(&a, &mut world);
+    assert_eq!(world.active_document.as_deref(), Some(a.as_path()));
+    assert_eq!(world.caches.active.file(), Some(a.as_path()));
+
+    open_document(&b, &mut world);
+    assert_eq!(world.active_document.as_deref(), Some(b.as_path()));
+    assert_eq!(
+        world.caches.active.file(),
+        Some(b.as_path()),
+        "the newly opened document must become the active one"
+    );
+
+    // And the cache really answers for b: `~a_proc` is on b.rs2's line 1, and
+    // the guarded getters only answer for the file the cache holds.
+    let proc = world
+        .caches
+        .active
+        .get_by_line_index(&b, 1, 8)
+        .expect("b.rs2's proc call is in the active cache");
+    assert_eq!(proc.word, "a_proc");
+    assert!(
+        world.caches.active.get_by_line_index(&a, 1, 0).is_none(),
+        "the cache must no longer answer for a.rs2"
+    );
+
+    // Closing b leaves no active document, and drops its cache rather than
+    // leaving a buffer-less file active.
+    close_document(&b, &mut world);
+    assert_eq!(world.active_document, None);
+    assert_eq!(world.caches.active.file(), None);
+    // Closing does not lose what the file declared — it is re-indexed from
+    // disk.
+    assert!(world.caches.identifiers.contains("b_proc", MatchTypeId::Proc));
+}
+
+#[test]
+fn a_rescan_re_points_the_active_file_cache() {
+    // `rebuildActiveFile` — `manager.ts:56`: a branch switch rescan must leave
+    // the user's document cached, not whichever file was scanned last.
+    let fixture = Fixture::build();
+    let mut world = fixture.scanned();
+    let a = fixture.path("scripts/a.rs2");
+    open_document(&a, &mut world);
+
+    full_scan(fixture.root(), &mut world);
     assert_eq!(world.caches.active.file(), Some(a.as_path()));
 }
 

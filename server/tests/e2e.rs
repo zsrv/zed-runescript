@@ -110,7 +110,14 @@ fn startup_registers_watchers_and_scans_the_workspace() {
         patterns.iter().any(|p| p.contains("rs2") && p.contains("pack")),
         "{patterns:?}"
     );
-    assert!(patterns.contains(&"**/.git/HEAD"), "{patterns:?}");
+    // The `.git/HEAD` watch is an absolute path rooted at the workspace
+    // folder: an unrooted `**/.git/HEAD` could never fire in Zed, which hides
+    // `.git` from the worktree scan that unrooted globs match against.
+    let expected_head = format!("{}/.git/HEAD", fixture.root().display());
+    assert!(
+        patterns.contains(&expected_head.as_str()),
+        "expected {expected_head} in {patterns:?}"
+    );
 
     // No `workspace/configuration` request: settings come from
     // `initializationOptions`.

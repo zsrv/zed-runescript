@@ -96,37 +96,36 @@ impl Backend {
         .unwrap_or_default()
     }
 
-    /// Rebuild one file under the world's write lock.
-    async fn rebuild(&self, path: PathBuf) {
-        let world = Arc::clone(&self.world);
-        let _ = tokio::task::spawn_blocking(move || {
-            scan::rebuild_file(&path, &mut world.blocking_write());
-        })
-        .await;
-    }
 }
 
 /// The `didChangeWatchedFiles` registration — V§2.5 loose ends, Z§B.
 ///
-/// Zed supports this method and does the watching itself, so the globs are
-/// plain relative strings, which it applies per worktree.
+/// Zed supports this method and does the watching itself, so the file-type
+/// glob is a plain relative string, which it applies per worktree.
 ///
-/// Two watchers, because they watch for different reasons: every file type the
-/// extension knows (`allFileTypes`, `eventHandlers.ts:26-27`) and `.git/HEAD`,
-/// whose change means a branch switch and therefore a full rescan
+/// Two kinds of watcher, because they watch for different reasons: every file
+/// type the extension knows (`allFileTypes`, `eventHandlers.ts:26-27`), and
+/// `.git/HEAD`, whose change means a branch switch and therefore a full rescan
 /// (`eventHandlers.ts:28-29, 206-209`).
-pub fn watched_files_registration() -> Registration {
+///
+/// **The `.git/HEAD` watcher must be an absolute path, one per workspace
+/// root** (controller ruling; the plan's `**/.git/HEAD` was defective). An
+/// unrooted glob in Zed is matched against worktree *scan* events
+/// (`lsp_store.rs:3939-3952`), and `.git` sits in Zed's default
+/// `file_scan_exclusions`, so events for it never arrive — the watch could
+/// never fire. An absolute path instead takes the `watched.abs_paths` branch
+/// (`lsp_store.rs:3953-3970`), which registers its own fs watcher and bypasses
+/// the scan exclusions.
+pub fn watched_files_registration(roots: &[PathBuf]) -> Registration {
     let suffixes = scan::all_file_types().join(",");
-    let watchers = vec![
-        FileSystemWatcher {
-            glob_pattern: GlobPattern::String(format!("**/*.{{{suffixes}}}")),
-            kind: None,
-        },
-        FileSystemWatcher {
-            glob_pattern: GlobPattern::String("**/.git/HEAD".to_string()),
-            kind: None,
-        },
-    ];
+    let mut watchers = vec![FileSystemWatcher {
+        glob_pattern: GlobPattern::String(format!("**/*.{{{suffixes}}}")),
+        kind: None,
+    }];
+    watchers.extend(roots.iter().map(|root| FileSystemWatcher {
+        glob_pattern: GlobPattern::String(git_head_path(root)),
+        kind: None,
+    }));
     Registration {
         id: WATCHED_FILES_REGISTRATION.to_string(),
         method: "workspace/didChangeWatchedFiles".to_string(),
@@ -137,8 +136,21 @@ pub fn watched_files_registration() -> Registration {
     }
 }
 
+/// The absolute `.git/HEAD` of a workspace root, as a watcher pattern.
+///
+/// Forward slashes throughout: LSP globs (and Zed's parser) speak them, and
+/// [`is_git_head`] reads the notification's path back through `Url`, not
+/// through this string.
+fn git_head_path(root: &Path) -> String {
+    let root = root.to_string_lossy().replace('\\', "/");
+    format!("{}/.git/HEAD", root.trim_end_matches('/'))
+}
+
 /// `onGitBranchChange` — `eventHandlers.ts:206-209`: any `.git/HEAD` write is
 /// a branch switch, and the whole cache is rebuilt.
+///
+/// Matching on the path's last two components, so it recognises the absolute
+/// form the watchers now register just as it does a relative one.
 fn is_git_head(path: &Path) -> bool {
     let mut parts = path.components().rev();
     parts.next().is_some_and(|last| last.as_os_str() == "HEAD")
@@ -253,9 +265,10 @@ impl LanguageServer for Backend {
         // depends on that answer. Awaiting it would let a slow (or silent)
         // client hold up the whole scan.
         let client = self.client.clone();
+        let roots = self.world.read().await.roots.clone();
         tokio::spawn(async move {
             if let Err(error) = client
-                .register_capability(vec![watched_files_registration()])
+                .register_capability(vec![watched_files_registration(&roots)])
                 .await
             {
                 client
@@ -304,11 +317,15 @@ impl LanguageServer for Backend {
             return;
         }
 
-        // `onActiveDocumentChange` — `eventHandlers.ts:158-159`: the opened
-        // file is rebuilt from its buffer, which also makes it the file the
-        // active-file cache holds.
+        // `onActiveDocumentChange` — `eventHandlers.ts:120-160`: the opened
+        // document becomes the active one and is rebuilt from its buffer,
+        // which is what makes the active-file cache hold it.
         if let Ok(path) = doc.uri.to_file_path() {
-            self.rebuild(path).await;
+            let world = Arc::clone(&self.world);
+            let _ = tokio::task::spawn_blocking(move || {
+                scan::open_document(&path, &mut world.blocking_write());
+            })
+            .await;
         }
     }
 
@@ -318,13 +335,21 @@ impl LanguageServer for Backend {
             return;
         };
         let uri = params.text_document.uri;
-        self.world
-            .write()
-            .await
-            .docs
-            .change(&uri, change.text, params.text_document.version);
+        let path = uri.to_file_path().ok();
+        {
+            let mut world = self.world.write().await;
+            world
+                .docs
+                .change(&uri, change.text, params.text_document.version);
+            // The document being typed in is by definition the active one —
+            // set now, not when the debounce fires, so a rebuild of some other
+            // file in between preserves the right cache.
+            if let Some(path) = &path {
+                scan::set_active_document(path, &mut world);
+            }
+        }
 
-        let Ok(path) = uri.to_file_path() else {
+        let Some(path) = path else {
             return;
         };
 
@@ -358,13 +383,17 @@ impl LanguageServer for Backend {
         {
             task.abort();
         }
+        let path = uri.to_file_path().ok();
         self.world.write().await.docs.close(&uri);
 
-        // The buffer is gone; whatever is on disk is now the truth.
-        if let Ok(path) = uri.to_file_path() {
-            if path.exists() {
-                self.rebuild(path).await;
-            }
+        // The buffer is gone; whatever is on disk is now the truth, and the
+        // closed document stops being the active one.
+        if let Some(path) = path {
+            let world = Arc::clone(&self.world);
+            let _ = tokio::task::spawn_blocking(move || {
+                scan::close_document(&path, &mut world.blocking_write());
+            })
+            .await;
         }
     }
 
@@ -528,7 +557,8 @@ mod tests {
 
     #[test]
     fn watched_files_registration_covers_every_suffix_and_git_head() {
-        let registration = watched_files_registration();
+        let roots = vec![PathBuf::from("/w/project"), PathBuf::from("/w/other/")];
+        let registration = watched_files_registration(&roots);
         assert_eq!(
             registration.method, "workspace/didChangeWatchedFiles",
             "the registration must name the notification Zed watches for us (Z§B)"
@@ -545,7 +575,7 @@ mod tests {
                 other => panic!("Zed applies plain string globs per worktree: {other:?}"),
             })
             .collect();
-        assert_eq!(globs.len(), 2, "{globs:?}");
+        assert_eq!(globs.len(), 3, "one file-type glob, one HEAD per root: {globs:?}");
 
         let files = &globs[0];
         for suffix in crate::scan::all_file_types() {
@@ -555,7 +585,27 @@ mod tests {
             );
         }
         assert!(files.starts_with("**/*.{"), "{files}");
-        assert_eq!(globs[1], "**/.git/HEAD");
+
+        // Absolute, one per root — an unrooted `**/.git/HEAD` could never fire
+        // in Zed, whose default `file_scan_exclusions` hide `.git` from the
+        // worktree scan that unrooted globs are matched against
+        // (`lsp_store.rs:3939-3970`).
+        assert_eq!(globs[1], "/w/project/.git/HEAD");
+        assert_eq!(globs[2], "/w/other/.git/HEAD", "a trailing slash is not doubled");
+        for glob in &globs[1..] {
+            assert!(
+                !glob.contains('*'),
+                "the HEAD watch must be a plain absolute path: {glob}"
+            );
+            assert!(is_git_head(Path::new(glob)), "{glob} must route to a rescan");
+        }
+
+        // No workspace folder, no HEAD watcher.
+        let registration = watched_files_registration(&[]);
+        let options: DidChangeWatchedFilesRegistrationOptions =
+            serde_json::from_value(registration.register_options.expect("register options"))
+                .expect("registration options round-trip");
+        assert_eq!(options.watchers.len(), 1);
     }
 
     #[test]
