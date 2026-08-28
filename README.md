@@ -10,24 +10,37 @@ A [Zed](https://zed.dev) extension providing language support for **RuneScript**
   local (`$`), game (`%`, `.%`) and constant (`^`) variables, `~proc` / `@label` calls,
   `def_*` declarations, `switch_*` blocks, `calc(...)` arithmetic, coord literals, and
   string interpolation / tags inside string literals.
+
+  The grammar was written for `.rs2` and `.cs2`. `.ls2`, `.ss2` and `.gs2` belong to
+  the same syntax family and are highlighted with the same grammar, so coverage of
+  anything specific to those dialects is not guaranteed — but in the VS Code extension
+  those suffixes were registered with no grammar attached at all.
+
+  The pinned upstream grammar also does not yet handle the var-args `queue*`-family
+  call forms, so some real scripts show unhighlighted or error regions around them
+  (an upstream limitation, tracked at
+  [LostCityRS/tree-sitter-runescript](https://github.com/LostCityRS/tree-sitter-runescript)).
 - **Outline view**: every `[trigger,subject]` script block appears as an outline item,
   with the trigger shown as context and the subject as the item name.
-- **Bracket matching and auto-close** for `()`, `{}`, `[]`, `""` and `''`, with quotes
-  suppressed inside strings.
+- **Bracket matching** for `()`, `{}` and `[]`, plus **auto-closing pairs** for those
+  three and for `""` and `''` — the quote pairs are suppressed inside strings and
+  comments.
 - **Auto-indent** inside `{ ... }` and `( ... )` blocks.
 - **Comment toggling** for `//` line comments and `/* */` block comments.
 - **20 snippets** ported from the VS Code extension: dialogue helpers (`chatnpc`,
-  `chatplayer`, `mes`, `mesbox`, `objbox`), multi-option menus (`multi2`…`multi5` and
-  their `_header` variants), `proc` / `label` scaffolds (with and without params), a
-  drop-table skeleton (`drop`) and `givexp`.
+  `chatplayer`, `mes`, `mesbox`, `objbox`, `doubleobjbox`), multi-option menus
+  (`multi2`…`multi5` and their `_header` variants), `proc` / `label` scaffolds (with
+  and without params), a drop-table skeleton (`drop`) and `givexp`.
 - **A second language, "RuneScript Config"**, for the LostCity config formats. It is
   driven by `confscript`, a small tree-sitter grammar authored in this repository
   (`tree-sitter-confscript/`), which covers `[section]` headers,
-  `key=value,value,…` properties and `//` / `/* */` comments. Values are classified in
-  the highlight queries rather than the grammar: numbers (`2000`, `-1`, `0x8256`),
-  measurements (`2lb`), underscore coordinates (`0_50_50_12`), booleans
-  (`yes`/`no`/`true`/`false`) and `^constant` references. Section headers appear in the
-  outline view, and `[`/`]` auto-close and match. Registered suffixes:
+  `key=value,value,…` properties and `//` line comments. (The config packer treats only
+  lines starting with `//` as comments; the format has no block-comment syntax.) Values
+  are classified in the highlight queries rather than the grammar: numbers (`2000`,
+  `-1`, `0x8256`), measurements (`2lb`), underscore coordinates (`0_50_50_12`),
+  booleans (`yes`/`no`/`true`/`false`) and `^constant` references. Section headers
+  appear in the outline view; `[`/`]` match and auto-close, and `"` auto-closes too.
+  Registered suffixes:
 
   `.obj` `.loc` `.npc` `.dbtable` `.dbrow` `.param` `.struct` `.enum` `.varp`
   `.varbit` `.varn` `.vars` `.inv` `.seq` `.spotanim` `.mesanim` `.idk` `.hunt`
@@ -36,10 +49,19 @@ A [Zed](https://zed.dev) extension providing language support for **RuneScript**
   One grammar plus query-level classification stands in for the ~19 near-identical
   TextMate grammars the VS Code extension shipped.
 
-The RuneScript tree-sitter grammar was written for `.rs2` and `.cs2`. `.ls2`, `.ss2`
-and `.gs2` belong to the same syntax family and are highlighted with the same grammar,
-so coverage of anything specific to those dialects is not guaranteed — but in the VS
-Code extension those suffixes were registered with no grammar attached at all.
+### Known limitations of the config language
+
+The `confscript` grammar parses the whole LostCityRS/Content config corpus
+(1184/1184 files) without errors, but a few constructs are still unsupported or
+diverge from the packer:
+
+- A value ending in a bare `/` immediately before the end of the line fails to parse
+  (`ratio=1/`). A `/` in the middle of a value (`1/2`) is fine.
+- A trailing `//` after a value is highlighted as a comment, but the game packer
+  treats only whole lines starting with `//` as comments — so on such a line the
+  packer considers `// …` part of the value.
+- A leading empty value (`key=,x`) is not accepted; empty values elsewhere
+  (`key=`, `key=a,b,`) are.
 
 ## Installing as a dev extension
 
@@ -58,23 +80,36 @@ so there is nothing to build by hand and no toolchain to install.
 To pick up changes to the query files, reload the dev extension from the Extensions
 page (or restart Zed).
 
-### Publishing note
+### Publishing checklist
 
-`extension.toml` currently points `[grammars.confscript].repository` at a local
-`file:///…` URL for this clone, because the `confscript` grammar lives inside this
-repository and Zed resolves every grammar by `repository` + `commit`. That works for a
-dev extension on this machine only.
+This extension is not ready to publish yet. Before submitting it to the Zed extension
+registry:
 
-Before publishing to the Zed extension registry, push this repository (or the grammar
-on its own) to GitHub and change `[grammars.confscript]` to the public URL together
-with the commit that contains `tree-sitter-confscript/src/`:
+1. **Choose a license.** There is no `LICENSE` file and no license is declared
+   anywhere in the repository — see [License](#license) below. This has to be settled
+   first, because the extension registry distributes the code.
+2. **Set a real `repository` URL in `extension.toml`.** The current value,
+   `https://github.com/LostCityRS/zed-runescript`, is a placeholder that does not
+   resolve; point it at wherever this extension actually gets pushed.
+3. **Confirm `authors` in `extension.toml`.** It currently lists the contact address
+   of the person who wrote this Zed port, not the LostCityRS project.
+4. **Update the links in `tree-sitter-confscript/tree-sitter.json`.**
+   `metadata.links.repository` carries the same placeholder URL as `extension.toml`
+   and should move with it.
+5. **Swap the `confscript` grammar source from `file://` to GitHub.**
+   `extension.toml` currently points `[grammars.confscript].repository` at a local
+   `file:///…` URL for this clone, because the `confscript` grammar lives inside this
+   repository and Zed resolves every grammar by `repository` + `commit`. That works
+   for a dev extension on this machine only. Push this repository (or the grammar on
+   its own) to GitHub and change `[grammars.confscript]` to the public URL together
+   with the commit that contains `tree-sitter-confscript/src/`:
 
-```toml
-[grammars.confscript]
-repository = "https://github.com/LostCityRS/zed-runescript"
-commit = "<sha of the pushed commit containing tree-sitter-confscript/src>"
-path = "tree-sitter-confscript"
-```
+   ```toml
+   [grammars.confscript]
+   repository = "https://github.com/LostCityRS/zed-runescript"
+   commit = "<sha of the pushed commit containing tree-sitter-confscript/src>"
+   path = "tree-sitter-confscript"
+   ```
 
 Whenever `tree-sitter-confscript/grammar.js` changes, re-run
 `npx tree-sitter-cli@0.24.7 generate` in `tree-sitter-confscript/`, commit the
@@ -102,5 +137,14 @@ included:
 
 ## License
 
-See the upstream LostCityRS projects for licensing of the grammar and the original
-VS Code extension.
+**No license has been chosen for this repository yet.** There is no `LICENSE` file,
+and nothing here — the extension, the query files, the snippets, or the
+`tree-sitter-confscript` grammar — is currently offered under any license terms.
+
+Picking one is a prerequisite for publishing (see the
+[publishing checklist](#publishing-checklist)). It also needs to be reconciled with
+the upstream LostCityRS projects this work derives from: the
+[RuneScriptLanguage](https://github.com/LostCityRS/RuneScriptLanguage) VS Code
+extension the snippets were ported from, and the
+[tree-sitter-runescript](https://github.com/LostCityRS/tree-sitter-runescript) grammar
+this extension depends on.

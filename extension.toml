@@ -2,7 +2,7 @@ id = "runescript"
 name = "RuneScript"
 version = "0.1.0"
 schema_version = 1
-authors = ["LostCityRS"]
+authors = ["fishing.net294@passmail.com"]
 description = "RuneScript and LostCity config file support."
 repository = "https://github.com/LostCityRS/zed-runescript"
 snippets = ["./snippets/runescript.json"]
@@ -13,5 +13,5 @@ commit = "cf85bbd5da0c5ad243301d889c7f84d790a4cae4"
 
 [grammars.confscript]
 repository = "https://github.com/zsrv/zed-runescript"
-commit = "a4501d063c60a1db977b18d1b46115381267ad50"
+commit = "364924e66c9b39f79b028734d6d3171b1933902a"
 path = "tree-sitter-confscript"

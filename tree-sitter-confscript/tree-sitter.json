@@ -33,10 +33,9 @@
   ],
   "metadata": {
     "version": "0.1.0",
-    "license": "MIT",
     "description": "Tree-sitter grammar for LostCity config files",
     "links": {
-      "repository": "https://github.com/tree-sitter/tree-sitter-confscript"
+      "repository": "https://github.com/LostCityRS/zed-runescript"
     }
   },
   "bindings": {
