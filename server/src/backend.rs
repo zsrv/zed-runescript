@@ -97,6 +97,22 @@ impl Backend {
         .unwrap_or_default()
     }
 
+    /// Send every `textDocument/publishDiagnostics` the store has waiting.
+    ///
+    /// Called after the scan and after every rebuild, the debounced one
+    /// included — the reference republishes at exactly those points
+    /// (`manager.ts:107, 130`), and a retraction triggered by one file's
+    /// rebuild lands on a *different* file, so the drain is never restricted to
+    /// the file that was rebuilt.
+    ///
+    /// The lock discipline is [`Backend::read_world`]'s: the store is drained
+    /// and the open buffers are copied under a read guard taken on a blocking
+    /// thread, and the conversion — which may read a file that is not open —
+    /// happens after that guard is gone.
+    async fn publish_diagnostics(&self) {
+        publish_diagnostics(Arc::clone(&self.world), self.client.clone()).await;
+    }
+
     /// Run one read-only request against the world.
     ///
     /// The two rules this exists to enforce, both of them the controller's
@@ -121,6 +137,20 @@ impl Backend {
         tokio::task::spawn_blocking(move || f(&world.blocking_read()))
             .await
             .unwrap_or_default()
+    }
+}
+
+/// [`Backend::publish_diagnostics`], as a free function so the debounced
+/// rebuild — which owns no `&self` — can call it too.
+async fn publish_diagnostics(world: Arc<RwLock<World>>, client: Client) {
+    let held = Arc::clone(&world);
+    let pending = tokio::task::spawn_blocking(move || {
+        features::diagnostics::take_pending(&held.blocking_read())
+    })
+    .await
+    .unwrap_or_default();
+    for (uri, diagnostics) in pending.resolve() {
+        client.publish_diagnostics(uri, diagnostics, None).await;
     }
 }
 
@@ -265,6 +295,9 @@ impl LanguageServer for Backend {
             let mut world = self.world.write().await;
             world.settings = Settings::from_value(params.initialization_options.as_ref());
             world.roots = workspace_roots(&params);
+            // The diagnostics store is both the scan's observer and hover's
+            // suppression source, so it has to exist before the first scan.
+            features::diagnostics::Diagnostics::install(&mut world);
         }
 
         Ok(InitializeResult {
@@ -310,6 +343,9 @@ impl LanguageServer for Backend {
         });
 
         let stats = self.scan_workspace().await;
+        // `rebuildFileDiagnostics` ran per file during the scan
+        // (`manager.ts:107`); this is where the results reach the client.
+        self.publish_diagnostics().await;
         self.client
             .log_message(
                 MessageType::INFO,
@@ -391,6 +427,7 @@ impl LanguageServer for Backend {
                 scan::open_document(&path, &mut world.blocking_write());
             })
             .await;
+            self.publish_diagnostics().await;
         }
     }
 
@@ -421,12 +458,16 @@ impl LanguageServer for Backend {
         // `onActiveFileTextChange` — `eventHandlers.ts:87-108`: rebuild 150ms
         // after the last keystroke, and let a newer edit supersede this one.
         let world = Arc::clone(&self.world);
+        let client = self.client.clone();
         let task = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(DEBOUNCE_MS)).await;
+            let held = Arc::clone(&world);
             let _ = tokio::task::spawn_blocking(move || {
-                scan::rebuild_file(&path, &mut world.blocking_write());
+                scan::rebuild_file(&path, &mut held.blocking_write());
             })
             .await;
+            // The debounced path publishes like every other rebuild.
+            publish_diagnostics(world, client).await;
         });
         let superseded = self
             .debounced
@@ -459,6 +500,7 @@ impl LanguageServer for Backend {
                 scan::close_document(&path, &mut world.blocking_write());
             })
             .await;
+            self.publish_diagnostics().await;
         }
     }
 
@@ -475,6 +517,7 @@ impl LanguageServer for Backend {
         // event in the same batch.
         if paths.iter().any(|(_, path)| is_git_head(path)) {
             let stats = self.scan_workspace().await;
+            self.publish_diagnostics().await;
             self.client
                 .log_message(
                     MessageType::INFO,
@@ -516,6 +559,7 @@ impl LanguageServer for Backend {
             }
         })
         .await;
+        self.publish_diagnostics().await;
     }
 }
 

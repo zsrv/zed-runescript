@@ -18,8 +18,11 @@ use std::sync::Arc;
 
 use tower_lsp::lsp_types::Url;
 
-use crate::cache::{Caches, FileIdentifiers, IdentifierKey, ProjectFiles, EXCLUDED_DIRS};
+use crate::cache::{
+    Caches, FileIdentifiers, IdentifierCache, IdentifierKey, ProjectFiles, EXCLUDED_DIRS,
+};
 use crate::config::Settings;
+use crate::features::diagnostics::RawDiagnostic;
 use crate::filetype::FileKind;
 use crate::gating::advanced_features_enabled_for_type;
 use crate::matching::{match_file, FileMatch, MatchResult};
@@ -134,6 +137,28 @@ pub fn workspace_files(root: &Path) -> Vec<PathBuf> {
 // Observers
 // ---------------------------------------------------------------------------
 
+/// What an observer may read while the world's write lock is held.
+///
+/// **A Task 8 extension of the Task 6 seam.** Both diagnostic checks are
+/// questions about workspace state — "is this identifier declared anywhere?"
+/// (`unknownIdentifierDiagnostic.ts:25`), "does this file exist?"
+/// (`unknownFileDiagnostic.ts:18`) — and the injection path has to walk a
+/// removed declaration's references (`diagnostics.ts:134`). The reference asks
+/// its module-level singletons; an observer that is handed only a path and a
+/// match list cannot ask anything, so the caches come with the call.
+///
+/// Nothing here may be stored: it borrows the world for the duration of the
+/// hook, which is exactly how long the reference's questions are asked.
+pub struct RebuildContext<'a> {
+    pub identifiers: &'a IdentifierCache,
+    pub project_files: &'a ProjectFiles,
+    /// `getSettingValue(Settings.ShowDiagnostics)` — `diagnostics.ts:71`.
+    pub diagnostics_enabled: bool,
+    /// `isAdvancedFeaturesEnabled(uri)` for the file the hook names —
+    /// `diagnostics.ts:72`.
+    pub features_enabled: bool,
+}
+
 /// The hooks Task 8 (diagnostics) consumes.
 ///
 /// `on_file_matched` is `rebuildFileDiagnostics` (`manager.ts:107, 129`); the
@@ -141,24 +166,51 @@ pub fn workspace_files(root: &Path) -> Vec<PathBuf> {
 /// (`diagnostics.ts:99-116`), which is what lets a new declaration clear the
 /// "unknown identifier" diagnostics its references were carrying, and a
 /// removed one re-raise them.
+///
+/// **Task 8 extended the surface** with the three file-lifecycle hooks the
+/// reference has and Task 6 had no caller for: `handleFileCreated`
+/// (`diagnostics.ts:172-178`), `handleFileDeleted` (`:180-204`) and the
+/// `clearFileDiagnostics`/`clearAllDiagnostics` halves of `clearFile`/
+/// `clearAll` (`manager.ts:174-186, 200-204`). See [`delete_file`] and
+/// [`create_file`] for the *ordering* those hooks are fired in, which the
+/// reference fixes at `eventHandlers.ts:162-178` and which Task 6's delete
+/// path did not follow.
 pub trait RebuildObserver: Send + Sync {
-    fn on_file_matched(&self, _path: &Path, _matches: &[MatchResult]) {}
-    fn on_declaration_added(&self, _key: &IdentifierKey) {}
-    fn on_declaration_removed(&self, _key: &IdentifierKey) {}
+    fn on_file_matched(&self, _path: &Path, _matches: &[MatchResult], _cx: &RebuildContext<'_>) {}
+    fn on_declaration_added(&self, _key: &IdentifierKey, _cx: &RebuildContext<'_>) {}
+    fn on_declaration_removed(&self, _key: &IdentifierKey, _cx: &RebuildContext<'_>) {}
+    /// `handleFileCreated` — `diagnostics.ts:172-178`.
+    fn on_file_created(&self, _path: &Path, _cx: &RebuildContext<'_>) {}
+    /// `handleFileDeleted` — `diagnostics.ts:180-204`.
+    fn on_file_deleted(&self, _path: &Path, _cx: &RebuildContext<'_>) {}
+    /// `clearFileDiagnostics` — `diagnostics.ts:44-47`, the diagnostics half of
+    /// `clearFile` (`manager.ts:200-204`).
+    fn on_file_cleared(&self, _path: &Path) {}
+    /// `clearAllDiagnostics` — `diagnostics.ts:39-42`, from `clearAll`
+    /// (`manager.ts:174-186`).
+    fn on_clear_all(&self) {}
 }
 
-/// The published diagnostics, as far as the *features* need to see them —
-/// `getFileDiagnostics` (`src/core/diagnostics.ts`).
+/// The published diagnostics, as far as the *features* and the publisher need
+/// to see them — `getFileDiagnostics` (`src/core/diagnostics.ts`).
 ///
 /// Hover's first bail-out is "a diagnostic already covers this position, so
-/// let the client show that instead" (`hoverProvider.ts:50-53`). The store
-/// itself is Task 8's; this is the seam it plugs into, and until it does
-/// [`World::diagnostic_at`] answers `false` and nothing is suppressed.
+/// let the client show that instead" (`hoverProvider.ts:50-53`).
+///
+/// **Task 8 extension**: [`DiagnosticsStore::drain`], the publish list. VS Code
+/// owns a `DiagnosticCollection` and repaints itself; an LSP server has to send
+/// `textDocument/publishDiagnostics`, so the store has to be able to say which
+/// files changed since it was last asked.
 pub trait DiagnosticsStore: Send + Sync {
     /// Whether any diagnostic published for `path` covers `(line, col)` —
     /// `diagnostics.find(d => d.range.contains(position))`. `col` is a byte
     /// offset, like every column inside this server.
     fn covers(&self, path: &Path, line: u32, col: u32) -> bool;
+
+    /// Every file whose diagnostics changed since the last drain, with the set
+    /// that is now current — empty for a file whose warnings were all
+    /// retracted, which is how a client is told to clear it.
+    fn drain(&self) -> Vec<(PathBuf, Vec<RawDiagnostic>)>;
 }
 
 /// The `handleFileUpdate` diff — `diagnostics.ts:102-116`.
@@ -287,6 +339,16 @@ impl World {
         advanced_features_enabled_for_type(file_type, &self.project_files, self.in_workspace(path))
     }
 
+    /// What an observer may read during a hook that names `path`.
+    pub fn rebuild_context(&self, path: &Path) -> RebuildContext<'_> {
+        RebuildContext {
+            identifiers: &self.caches.identifiers,
+            project_files: &self.project_files,
+            diagnostics_enabled: self.settings.diagnostics_enabled,
+            features_enabled: self.features_enabled(path),
+        }
+    }
+
     /// `getFileDiagnostics(uri).find(d => d.range.contains(position))` —
     /// `hoverProvider.ts:50-53`, against whatever store Task 8 installed.
     pub fn diagnostic_at(&self, path: &Path, line: u32, col: u32) -> bool {
@@ -345,10 +407,13 @@ pub fn full_scan(root: &Path, world: &mut World) -> ScanStats {
 pub fn full_scan_roots(roots: &[PathBuf], world: &mut World) -> ScanStats {
     let observer = world.observer.clone();
 
-    // 0 — `clearAll`.
+    // 0 — `clearAll`, `clearAllDiagnostics` (`manager.ts:174-186`) included.
     world.caches.clear();
     world.exceptions.clear();
     world.project_files.clear();
+    if let Some(observer) = &observer {
+        observer.on_clear_all();
+    }
 
     // 1 — the project-file set, and the file-name word exceptions with it.
     for root in roots {
@@ -392,7 +457,7 @@ pub fn full_scan_roots(roots: &[PathBuf], world: &mut World) -> ScanStats {
             if !declarations_only {
                 remember_parser_states(&mut world.docs, path, states);
                 if let Some(observer) = &observer {
-                    observer.on_file_matched(path, &matches);
+                    observer.on_file_matched(path, &matches, &world.rebuild_context(path));
                 }
             }
         }
@@ -480,13 +545,19 @@ pub fn rebuild_file(path: &Path, world: &mut World) -> Option<FileUpdate> {
         .unwrap_or_default();
     let update = FileUpdate::diff(&before, &after);
 
+    // `:130-131` — diagnostics for the file first, then the declaration diff
+    // against what the file used to declare. That order is what lets the diff
+    // see the fresh per-file set: a reference in *this* file to something this
+    // file no longer declares is already warned about by the rebuild, and the
+    // injection below then skips it as a duplicate.
     if let Some(observer) = &observer {
-        observer.on_file_matched(path, &matches);
+        let cx = world.rebuild_context(path);
+        observer.on_file_matched(path, &matches, &cx);
         for key in &update.added {
-            observer.on_declaration_added(key);
+            observer.on_declaration_added(key, &cx);
         }
         for key in &update.removed {
-            observer.on_declaration_removed(key);
+            observer.on_declaration_removed(key, &cx);
         }
     }
 
@@ -499,8 +570,30 @@ pub fn rebuild_file(path: &Path, world: &mut World) -> Option<FileUpdate> {
 }
 
 /// `onDeleteFile` — `eventHandlers.ts:162-169`.
+///
+/// **Task 8 corrected the ordering Task 6 shipped**, which ran the observer
+/// *after* `clearFile` and never told it the file itself was gone. The
+/// reference's four steps happen in this exact order, and every one of them
+/// depends on it:
+///
+/// 1. `handleFileDeletedDiagnostics` (`:164`) — before `removeUris`, so it can
+///    still find the identifier that named the file;
+/// 2. `removeUris` (`:165`) — the file leaves the project-file set;
+/// 3. `handleFileUpdateDiagnostics(getFileIdentifiers(uri), undefined)`
+///    (`:167`) — **before** `clearFile`, so the declaration's identifier still
+///    carries every reference the injection has to warn on;
+/// 4. `clearFile` (`:168`), which drops the caches *and* the file's own
+///    diagnostics (`manager.ts:200-204`).
 pub fn delete_file(path: &Path, world: &mut World) -> Option<FileUpdate> {
+    let observer = world.observer.clone();
+
+    // 1 — `:164`.
+    if let Some(observer) = &observer {
+        observer.on_file_deleted(path, &world.rebuild_context(path));
+    }
+    // 2 — `:165`.
     world.project_files.remove_path(path);
+    // `:166` — everything below is for tracked files only.
     if !is_monitored(path) {
         return None;
     }
@@ -511,11 +604,17 @@ pub fn delete_file(path: &Path, world: &mut World) -> Option<FileUpdate> {
         .cloned()
         .unwrap_or_default();
     let update = FileUpdate::diff(&before, &FileIdentifiers::default());
-    world.caches.clear_file(path);
-    if let Some(observer) = &world.observer.clone() {
+    // 3 — `:167`.
+    if let Some(observer) = &observer {
+        let cx = world.rebuild_context(path);
         for key in &update.removed {
-            observer.on_declaration_removed(key);
+            observer.on_declaration_removed(key, &cx);
         }
+    }
+    // 4 — `:168`.
+    world.caches.clear_file(path);
+    if let Some(observer) = &observer {
+        observer.on_file_cleared(path);
     }
     if world.caches.active.is_for(path) {
         world.caches.active.clear();
@@ -523,9 +622,16 @@ pub fn delete_file(path: &Path, world: &mut World) -> Option<FileUpdate> {
     Some(update)
 }
 
-/// `addUris` — `projectFilesCache.ts:35-37`, via `onCreateFile`
-/// (`eventHandlers.ts:171-178`).
+/// `onCreateFile` — `eventHandlers.ts:171-178`.
+///
+/// `handleFileCreatedDiagnostics` (`:173`) runs before `addUris` (`:174`), and
+/// so does the hook: the retraction is keyed by the file's name, not by the
+/// project-file set, so the set's state at that moment is irrelevant — but the
+/// order is the reference's and there is no reason to differ.
 pub fn create_file(path: &Path, world: &mut World) -> Option<FileUpdate> {
+    if let Some(observer) = &world.observer.clone() {
+        observer.on_file_created(path, &world.rebuild_context(path));
+    }
     world.project_files.add_path(path);
     rebuild_file(path, world)
 }

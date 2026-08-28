@@ -592,18 +592,18 @@ struct Recorder {
 }
 
 impl RebuildObserver for Recorder {
-    fn on_file_matched(&self, path: &Path, matches: &[MatchResult]) {
+    fn on_file_matched(&self, path: &Path, matches: &[MatchResult], _cx: &RebuildContext<'_>) {
         self.events
             .lock()
             .unwrap()
             .push(format!("matched {} ({})", file_name(path), matches.len()));
     }
 
-    fn on_declaration_added(&self, key: &IdentifierKey) {
+    fn on_declaration_added(&self, key: &IdentifierKey, _cx: &RebuildContext<'_>) {
         self.events.lock().unwrap().push(format!("+{}", key.0));
     }
 
-    fn on_declaration_removed(&self, key: &IdentifierKey) {
+    fn on_declaration_removed(&self, key: &IdentifierKey, _cx: &RebuildContext<'_>) {
         self.events.lock().unwrap().push(format!("-{}", key.0));
     }
 }

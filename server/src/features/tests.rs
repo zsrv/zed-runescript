@@ -173,6 +173,10 @@ impl DiagnosticsStore for LineDiagnostics {
     fn covers(&self, _path: &Path, line: u32, _col: u32) -> bool {
         line == self.0
     }
+
+    fn drain(&self) -> Vec<(PathBuf, Vec<crate::features::diagnostics::RawDiagnostic>)> {
+        Vec::new()
+    }
 }
 
 // --------------------------------------------------------------------------

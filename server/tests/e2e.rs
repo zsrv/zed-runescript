@@ -434,3 +434,86 @@ fn did_open_no_crash() {
 
     client.shutdown();
 }
+
+/// The mandatory Task 8 case: a warning is published for `b.rs2`, a file
+/// declaring the missing proc appears, and the *second* `publishDiagnostics`
+/// for `b.rs2` is empty — without `b.rs2` ever being re-matched.
+#[test]
+fn a_new_declaration_retracts_a_published_diagnostic() {
+    let fixture = Fixture::new()
+        .file(
+            "engine.rs2",
+            "[command,inv_add](inv $inv, obj $obj, int $count)(int)\n",
+        )
+        .file("script.pack", "0=inv_add\n")
+        .file(
+            "scripts/b.rs2",
+            "[proc,b_proc](int $n)(int)\nreturn(~missing_proc($n));\n",
+        )
+        .build();
+
+    let mut client = Client::spawn();
+    client.initialize(fixture.root());
+    let b_uri = harness::path_to_uri(&fixture.path("scripts/b.rs2"));
+
+    let first = wait_for_diagnostics(&mut client, &b_uri)
+        .unwrap_or_else(|| panic!("no diagnostics published for b.rs2"));
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert_eq!(
+        first[0].get("message").and_then(|m| m.as_str()),
+        Some("Unknown proc: missing_proc")
+    );
+    assert_eq!(first[0].get("severity").and_then(|s| s.as_i64()), Some(2));
+    assert_eq!(
+        first[0].get("source").and_then(|s| s.as_str()),
+        Some("runescript")
+    );
+    assert_eq!(
+        first[0].pointer("/range/start"),
+        Some(&serde_json::json!({ "line": 1, "character": 8 }))
+    );
+    assert_eq!(
+        first[0].pointer("/range/end"),
+        Some(&serde_json::json!({ "line": 1, "character": 20 })),
+        "the end column is the word's end + 1"
+    );
+
+    // The declaration appears on disk and the client reports the creation.
+    let a = fixture.write(
+        "scripts/a.rs2",
+        "[proc,missing_proc](int $n)(int)\nreturn($n);\n",
+    );
+    client.notify(
+        "workspace/didChangeWatchedFiles",
+        serde_json::json!({
+            "changes": [{ "uri": harness::path_to_uri(&a), "type": 1 }]
+        }),
+    );
+
+    let second = wait_for_diagnostics(&mut client, &b_uri)
+        .unwrap_or_else(|| panic!("b.rs2 was not republished after the declaration appeared"));
+    assert!(
+        second.is_empty(),
+        "the warning must be retracted, got {second:?}"
+    );
+
+    let stderr = client.stderr();
+    assert!(!stderr.contains("panicked"), "server panicked:\n{stderr}");
+    client.shutdown();
+}
+
+/// The next `textDocument/publishDiagnostics` naming `uri`.
+fn wait_for_diagnostics(client: &mut Client, uri: &str) -> Option<Vec<serde_json::Value>> {
+    let uri = uri.to_string();
+    let message = client.wait_for(Duration::from_secs(5), move |msg| {
+        msg.get("method").and_then(|m| m.as_str()) == Some("textDocument/publishDiagnostics")
+            && msg.pointer("/params/uri").and_then(|u| u.as_str()) == Some(uri.as_str())
+    })?;
+    Some(
+        message
+            .pointer("/params/diagnostics")
+            .and_then(|d| d.as_array())
+            .cloned()
+            .unwrap_or_default(),
+    )
+}
