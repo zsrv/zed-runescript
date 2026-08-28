@@ -80,11 +80,13 @@ fn startup_registers_watchers_and_scans_the_workspace() {
         "expected all six monitored files to be scanned: {message}"
     );
 
-    // The watchers were registered, with `.git/HEAD` among them.
+    // The watchers were registered, with `.git/HEAD` among them. The
+    // registration is sent independently of the scan, so wait for it rather
+    // than assuming an order.
     let registration = client
-        .buffered()
-        .into_iter()
-        .find(|msg| msg.get("method").and_then(|m| m.as_str()) == Some("client/registerCapability"))
+        .wait_for(Duration::from_secs(2), |msg| {
+            msg.get("method").and_then(|m| m.as_str()) == Some("client/registerCapability")
+        })
         .expect("the server must register didChangeWatchedFiles");
     let registrations = registration
         .pointer("/params/registrations")

@@ -247,19 +247,28 @@ impl LanguageServer for Backend {
             .await;
 
         // Zed registers the watchers and watches on our behalf (Z§B).
-        if let Err(error) = self
-            .client
-            .register_capability(vec![watched_files_registration()])
-            .await
-        {
-            self.client
-                .log_message(
-                    MessageType::WARNING,
-                    format!("client refused the file watchers ({error}); \
-                             external edits will not be picked up"),
-                )
-                .await;
-        }
+        //
+        // Deliberately *not* awaited here: `register_capability` resolves only
+        // when the client answers, and nothing about indexing the workspace
+        // depends on that answer. Awaiting it would let a slow (or silent)
+        // client hold up the whole scan.
+        let client = self.client.clone();
+        tokio::spawn(async move {
+            if let Err(error) = client
+                .register_capability(vec![watched_files_registration()])
+                .await
+            {
+                client
+                    .log_message(
+                        MessageType::WARNING,
+                        format!(
+                            "client refused the file watchers ({error}); \
+                             external edits will not be picked up"
+                        ),
+                    )
+                    .await;
+            }
+        });
 
         let stats = self.scan_workspace().await;
         self.client
